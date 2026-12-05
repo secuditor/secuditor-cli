@@ -1350,7 +1350,12 @@ class TestSuspiciousProcessesAudit(unittest.TestCase):
             patch.object(
                 audit,
                 "_preload_windows_persistence",
-                return_value=(set(), set(), set(), set(), set()),
+                return_value=({}, set(), set(), set(), set()),
+            ),
+            patch.object(
+                audit,
+                "_preload_windows_scheduled_tasks",
+                return_value={},
             ),
             patch.object(
                 audit,
@@ -1629,6 +1634,183 @@ class TestSummaryReport(unittest.TestCase):
             pwq_pwd = pwd_audit.audit()
         self.assertEqual(pwq_pwd["settings"]["minimum_length"]["value"], 14)
         self.assertIsInstance(pwq_pwd["settings"]["complexity"]["value"], list)
+
+    def test_v245_lite_sync_improvements(self):
+        """Verify v2.4.5 parity updates across Windows Server, SSL proxy, ACL bits, SYSVOL, and LOLBins."""
+        import tempfile
+        from secuditor.summary_report import build_summary_report
+
+        # 1. SystemSettings: Windows Server & LTSC edition mapping
+        sys_audit = SystemSettings()
+        sys_audit.system = "Windows"
+        reg_server = {
+            "ProductName": "Windows Server 2025",
+            "EditionID": "ServerDatacenterCor",
+            "DisplayVersion": "24H2",
+            "CurrentBuildNumber": "26100",
+        }
+        with patch(
+            "secuditor.system_settings.read_registry_value",
+            side_effect=lambda _r, _p, name: reg_server.get(name),
+        ):
+            self.assertEqual(
+                sys_audit._windows_os_name(),
+                "Windows Server 2025 (Datacenter (Server Core)) (24H2)",
+            )
+
+        # 2. EndpointSecurity: Windows Server EDR service detection & manage-bde BitLocker fallback
+        end_audit = SecurityAudit()
+        end_audit.system = "Windows"
+        with (
+            patch("secuditor.endpoint_security.is_windows_server", return_value=True),
+            patch.object(end_audit, "_windows_ps_bundle", return_value={"defender": {}}),
+            patch.object(
+                end_audit,
+                "_detect_server_edr_services",
+                return_value=[("CrowdStrike Falcon", True)],
+            ),
+            patch.object(end_audit, "_windows_bitlocker_manage_bde", return_value="Enabled"),
+            patch.object(end_audit, "_windows_firewall_managed_by", return_value={"managed": False, "product_name": None}),
+            patch.object(end_audit, "_windows_firewall_state", return_value="On"),
+            patch.object(end_audit, "_windows_auto_screen_lock", return_value="Default"),
+            patch.object(end_audit, "_windows_macro_policy", return_value=["Default"]),
+            patch.object(end_audit, "_windows_defender_asr", return_value="Not Configured"),
+            patch.object(end_audit, "_windows_uac", return_value="Default"),
+            patch.object(end_audit, "_windows_anonymous_access", return_value="Restricted"),
+            patch.object(end_audit, "_windows_efs_scan", return_value="No encrypted files"),
+            patch.object(end_audit, "_windows_system_restore", return_value="Disabled"),
+            patch.object(end_audit, "_run", return_value=""),
+            patch("secuditor.endpoint_security.read_registry_value", return_value=None),
+        ):
+            end_report = end_audit.audit()
+        self.assertEqual(
+            end_report["checks"]["Endpoint Protection"],
+            ["CrowdStrike Falcon (Active)"],
+        )
+        self.assertEqual(end_report["checks"]["BitLocker Drive Encryption"], "Enabled")
+
+        # 3. RemoteAccess: PKU2U absent -> Disabled (Default), RDP GPO precedence, Server WinRM default
+        rem_audit = RemoteAccessSettings()
+        with patch("secuditor.remote_access.read_registry_value", return_value=None):
+            self.assertEqual(rem_audit._windows_check_pku2u(), "Disabled (Default)")
+
+        with patch("secuditor.remote_access.is_windows_server", return_value=True):
+            verdict = rem_audit._winrm_verdict(
+                {"status": "Enabled", "running": True},
+                {"http": False, "https": False, "unknown": True},
+                [5985],
+                "Medium",
+                encrypted=True,
+            )
+        self.assertEqual(
+            verdict,
+            "Enabled, Moderate Risk (Server default HTTP 5985, encrypted)",
+        )
+        self.assertEqual(
+            rem_audit._evaluate_smb2_service_verdict({
+                "Service": {"Status": "Running", "StartType": "Automatic"},
+                "Config": {
+                    "EnableSMB2Protocol": True,
+                    "RequireSecuritySignature": False,
+                    "EncryptData": False,
+                    "RejectUnencryptedAccess": True,
+                    "EnableStrictNameChecking": True,
+                    "EnableAuthenticateUserSharing": False,
+                    "NullSessionShares": [],
+                },
+                "ClientSigningRequired": True,
+            }),
+            "Enabled, Moderate Risk (Server signing optional; Client signing enforced)",
+        )
+
+        # 4. SSLInterception: uncached OS root store verified by certifi -> Not Detected; proxy parse
+        ssl_audit = SSLInterception(host="example.com", port=443)
+        self.assertEqual(
+            ssl_audit._parse_proxy_host_port("http=10.0.0.1:8080;https=proxy.corp:3128"),
+            ("proxy.corp", 3128),
+        )
+        cert_der = TestSSLInterceptionAudit._build_test_der(
+            "DigiCert Inc", "example.com"
+        )
+        stage1_calls = {"n": 0}
+
+        def fake_fetch(host, port, context, connect_host=None, proxy=None):
+            stage1_calls["n"] += 1
+            if stage1_calls["n"] == 1:
+                raise ssl.SSLCertVerificationError("unable to get local issuer certificate")
+            return cert_der, "TLSv1.3", "93.184.216.34"
+
+        with (
+            patch.object(ssl_audit, "_get_configured_https_proxy", return_value=(None, False)),
+            patch.object(ssl_audit, "_fetch_peer_cert", side_effect=fake_fetch),
+            patch.object(ssl_audit, "_verify_public_chain", return_value=True),
+        ):
+            ssl_res = ssl_audit.audit()
+        self.assertEqual(ssl_res["verdict"], "Not Detected")
+        self.assertFalse(ssl_res["ssl_interception_detected"])
+        self.assertIn("uncached", ssl_res["interception_reason"].lower())
+
+        # 5. SensitivePaths: ACE data bits, public-only PEM filter, OS Log DB downgrade, SYSVOL GPP scan
+        self.assertEqual(SensitivePaths._ace_data_bits(0x00020080), 0)  # READ_CONTROL | READ_ATTRIBUTES only
+        self.assertEqual(SensitivePaths._ace_data_bits(0x80000000), 1)  # GENERIC_READ -> FILE_READ_DATA
+        self.assertEqual(SensitivePaths._ace_data_bits(0x10000000), 7)  # GENERIC_ALL
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pub_pem = os.path.join(tmpdir, "corp_ca.pem")
+            with open(pub_pem, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n")
+            priv_pem = os.path.join(tmpdir, "server_key.pem")
+            with open(priv_pem, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----\n")
+            self.assertTrue(SensitivePaths._is_public_only_pem(pub_pem))
+            self.assertFalse(SensitivePaths._is_public_only_pem(priv_pem))
+
+            # SYSVOL GPP directory scan
+            sysvol_dir = os.path.join(tmpdir, "SYSVOL", "corp.local", "Policies", "{GUID}", "Machine", "Preferences", "Groups")
+            os.makedirs(sysvol_dir, exist_ok=True)
+            gpp_xml = os.path.join(sysvol_dir, "Groups.xml")
+            with open(gpp_xml, "w", encoding="utf-8") as fh:
+                fh.write("<Groups/>")
+            sp_audit = SensitivePaths()
+            with patch.object(sp_audit, "inspect_acl", return_value=("shared", "Shared: AuthUsers")):
+                sysvol_findings = sp_audit._scan_target_directory(os.path.join(tmpdir, "SYSVOL"))
+            self.assertTrue(any(f["target"].endswith("Groups.xml") for f in sysvol_findings))
+
+        risk_log_db, _, _ = SensitivePaths._classify_file(
+            r"C:\Windows\System32\LogFiles\Sum\Current.mdb",
+            "shared",
+            "Shared: Users",
+        )
+        self.assertEqual(risk_log_db, "Low")
+
+        # 6. SuspiciousProcesses: cmdline secret redaction + LOLBin not discounted
+        redacted = SuspiciousProcesses._format_cmdline_preview(
+            "powershell.exe -enc AAAA --password SuperSecret123 --token abcdef"
+        )
+        self.assertNotIn("SuperSecret123", redacted)
+        self.assertNotIn("abcdef", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        # 7. SummaryReport: LAPS N/A on Domain Controller + Server default PS Remoting Pass
+        dc_summary = build_summary_report({
+            "domain_settings": {
+                "platform": "Windows",
+                "domain_role": {"status": "detected", "value": "Primary Domain Controller"},
+                "affiliation": {"status": "detected", "value": {"type": "Active Directory", "name": "CORP"}},
+                "laps": {"status": "unknown", "value": None},
+            },
+            "remote_access": {
+                "platform": "Windows",
+                "checks": {
+                    "PowerShell Remoting": "Enabled, Moderate Risk (Server default)",
+                    "Remote Desktop": "Disabled (Group Policy)",
+                },
+            },
+        })
+        dc_by_elem = {r["element"]: r for r in dc_summary["rows"]}
+        self.assertEqual(dc_by_elem["LAPS Protection"]["result"], "N/A")
+        self.assertEqual(dc_by_elem["PowerShell Remoting"]["result"], "Pass")
+        self.assertEqual(dc_by_elem["Remote Desktop"]["result"], "Pass")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 """Cross-platform behavioral audit for suspicious running processes."""
 
 import glob
+import html
 import ipaddress
 import json
 import math
@@ -12,10 +13,16 @@ import plistlib
 import re
 import shutil
 import sys
+import time
+import xml.etree.ElementTree as ET
 
 import psutil
 
-from ._utils import find_powershell, run_command_result, run_powershell
+from ._utils import (
+    is_server_core,
+    run_command_result,
+    verify_authenticode_native,
+)
 
 __all__ = ["SuspiciousProcesses", "SuspiciousProcessesAudit", "RISK_THRESHOLD"]
 
@@ -101,12 +108,15 @@ class SuspiciousProcessesAudit:
         r"C:\Windows\servicing",
         r"C:\Windows\UUS",
         r"C:\Windows\Microsoft.NET",
+        r"C:\ProgramData\Microsoft\Windows Defender\Platform",
+        r"C:\Program Files\Windows Defender",
     )
 
     _WINDOWS_APP_PREFIXES = (
         r"C:\Program Files",
         r"C:\Program Files (x86)",
         r"C:\Program Files\WindowsApps",
+        r"C:\ProgramData\Microsoft\Windows Defender\Platform",
     )
 
     _POSIX_SYSTEM_PREFIXES = (
@@ -168,7 +178,7 @@ class SuspiciousProcessesAudit:
         "startmenuexperiencehost.exe", "runtimebroker.exe",
         "backgroundtaskhost.exe", "taskhostw.exe", "ctfmon.exe",
         "textinputhost.exe", "fontdrvhost.exe", "dllhost.exe",
-        "openconsole.exe", "logonui.exe", "searchhost.exe",
+        "logonui.exe", "searchhost.exe",
         "searchindexer.exe", "searchfilterhost.exe", "searchprotocolhost.exe",
         "securityhealthservice.exe", "securityhealthsystray.exe",
         "smartscreen.exe", "unsecapp.exe", "wudfhost.exe", "dashost.exe",
@@ -179,6 +189,8 @@ class SuspiciousProcessesAudit:
         "presentationfontcache.exe", "audiodg.exe",
         "applicationframehost.exe", "useroobebroker.exe", "comppkgsrv.exe",
         "mousocoreworker.exe", "ngciso.exe", "sppsvc.exe", "wlms.exe",
+        "msmpeng.exe", "mpdefendercoreservice.exe", "nissrv.exe",
+        "vmwp.exe", "vmms.exe", "sudo.exe", "sshd.exe", "w3wp.exe",
     })
 
     _POSIX_KNOWN_SYSTEM = frozenset({
@@ -197,7 +209,8 @@ class SuspiciousProcessesAudit:
         "searchapp.exe", "crossdeviceresume.exe", "crossdeviceservice.exe",
         "microsoftstartfeedprovider.exe", "phoneexperiencehost.exe",
         "widgetservice.exe", "widgetboard.exe", "widgets.exe",
-        "wslservice.exe",
+        "wslservice.exe", "sshd.exe", "w3wp.exe", "sqlservr.exe",
+        "vmwp.exe", "msmpeng.exe", "mpdefendercoreservice.exe",
         # POSIX equivalents
         "chrome", "chromium", "firefox", "brave", "safari", "slack",
         "discord", "zoom", "telegram-desktop", "spotify", "code",
@@ -280,15 +293,47 @@ class SuspiciousProcessesAudit:
         except ValueError:
             return True
 
+    _CMD_SECRET_RE = re.compile(
+        r"(?i)((?:--?|/)(?:password|passwd|pwd|pass|token|api[-_]?key|secret|auth)"
+        r"\s*(?:=|:|\s+)\s*|authorization:\s*bearer\s+)(?:\"[^\"]*\"|'[^']*'|\S+)"
+    )
+
+    @classmethod
+    def _format_cmdline_preview(cls, raw_cmdline: str, max_len: int = 140) -> str:
+        """Return a single-line, credential-redacted, length-capped preview of a process cmdline."""
+        if not raw_cmdline:
+            return ""
+        collapsed = re.sub(r"\s+", " ", str(raw_cmdline)).strip()
+        if not collapsed:
+            return ""
+        sanitized = cls._CMD_SECRET_RE.sub(r"\1[REDACTED]", collapsed)
+        if len(sanitized) > max_len:
+            return sanitized[: max_len - 3].rstrip() + "..."
+        return sanitized
+
     @staticmethod
     def _compile_cmd_patterns(patterns):
         compiled = []
         for pat in patterns:
-            token = re.escape(pat.lower())
+            parts = pat.lower().split()
             if pat.startswith("-"):
-                regex = re.compile(rf"(?:^|[\s\"'(/]){token}(?=$|[\s\"'=:;)\]])")
+                token = re.escape(pat.lower())
+                regex = re.compile(rf"(?:^|[\s\"'(/|&]){token}(?=$|[\s\"'=:;)\]|&])")
+            elif len(parts) > 1:
+                first = re.escape(parts[0])
+                if not parts[0].endswith((".exe", ".dll")) and not parts[0].startswith(("-", "/")):
+                    first += r"(?:\.exe)?"
+                rest = r"\s+".join(re.escape(part) for part in parts[1:])
+                regex = re.compile(
+                    rf"(?:^|[\s\"'\\/(\[.:,;|&]){first}[\"']?\s+{rest}(?=$|[\s\"'();.,:\]|&])"
+                )
             else:
-                regex = re.compile(rf"(?:^|[\s\"'\\/(\[.]){token}(?=$|[\s\"'();.,:\]])")
+                token = re.escape(parts[0])
+                if not parts[0].endswith((".exe", ".dll")) and "/" not in parts[0]:
+                    token += r"(?:\.exe)?"
+                regex = re.compile(
+                    rf"(?:^|[\s\"'\\/(\[.:,;|&]){token}(?=$|[\s\"'();.,:\]|&])"
+                )
             compiled.append((pat, regex))
         return compiled
 
@@ -351,8 +396,9 @@ class SuspiciousProcessesAudit:
             return [p.replace("\\", "/").rstrip("/") for p in prefixes]
 
         sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
-        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
         pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
         resolved = []
         for p in prefixes:
             pl = p.lower()
@@ -362,6 +408,8 @@ class SuspiciousProcessesAudit:
                 p = pf86 + p[len("C:\\Program Files (x86)"):]
             elif pl.startswith("c:\\program files"):
                 p = pf + p[len("C:\\Program Files"):]
+            elif pl.startswith("c:\\programdata"):
+                p = prog_data + p[len("C:\\ProgramData"):]
             resolved.append(os.path.normcase(os.path.abspath(p)))
         return resolved
 
@@ -387,7 +435,7 @@ class SuspiciousProcessesAudit:
     # --- Persistence preloaders (zero pywin32) ---
 
     def _preload_windows_persistence(self):
-        run_execs = set()
+        run_execs: dict[str, list[str]] = {}
         runonce_execs = set()
         winlogon_execs = set()
         startup_execs = set()
@@ -400,6 +448,30 @@ class SuspiciousProcessesAudit:
 
         wow64 = getattr(winreg, "KEY_WOW64_64KEY", 0)
         wow32 = getattr(winreg, "KEY_WOW64_32KEY", 0)
+
+        def _enum_run_keys(hive_label, hive, subkey, access):
+            try:
+                with winreg.OpenKey(hive, subkey, 0, access) as key:
+                    idx = 0
+                    while True:
+                        try:
+                            val_name, val, _ = winreg.EnumValue(key, idx)
+                            idx += 1
+                            if isinstance(val, str):
+                                exe = self._extract_exec_name(val)
+                                if exe:
+                                    label = (
+                                        f"{hive_label}\\...\\Run\\{val_name}"
+                                        if val_name
+                                        else f"{hive_label}\\...\\Run"
+                                    )
+                                    bucket = run_execs.setdefault(exe, [])
+                                    if label not in bucket:
+                                        bucket.append(label)
+                        except OSError:
+                            break
+            except OSError:
+                pass
 
         def _enum_reg_values(hive, subkey, access, dest):
             try:
@@ -418,15 +490,18 @@ class SuspiciousProcessesAudit:
             except OSError:
                 pass
 
-        for subkey, dest in (
-            (r"Software\Microsoft\Windows\CurrentVersion\Run", run_execs),
-            (r"Software\Microsoft\Windows\CurrentVersion\RunOnce", runonce_execs),
-        ):
-            _enum_reg_values(winreg.HKEY_CURRENT_USER, subkey, winreg.KEY_READ, dest)
-            _enum_reg_values(winreg.HKEY_LOCAL_MACHINE, subkey, winreg.KEY_READ | wow64, dest)
-            _enum_reg_values(winreg.HKEY_LOCAL_MACHINE, subkey, winreg.KEY_READ | wow32, dest)
+        run_subkey = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        _enum_run_keys("HKCU", winreg.HKEY_CURRENT_USER, run_subkey, winreg.KEY_READ)
+        _enum_run_keys("HKLM", winreg.HKEY_LOCAL_MACHINE, run_subkey, winreg.KEY_READ | wow64)
+        _enum_run_keys("HKLM32", winreg.HKEY_LOCAL_MACHINE, run_subkey, winreg.KEY_READ | wow32)
 
-        # Winlogon Shell / Userinit
+        runonce_subkey = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
+        _enum_reg_values(winreg.HKEY_CURRENT_USER, runonce_subkey, winreg.KEY_READ, runonce_execs)
+        _enum_reg_values(winreg.HKEY_LOCAL_MACHINE, runonce_subkey, winreg.KEY_READ | wow64, runonce_execs)
+        _enum_reg_values(winreg.HKEY_LOCAL_MACHINE, runonce_subkey, winreg.KEY_READ | wow32, runonce_execs)
+
+        # Winlogon Shell / Userinit (Server Core uses cmd.exe as default Shell)
+        on_server_core = is_server_core()
         try:
             with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
@@ -438,9 +513,14 @@ class SuspiciousProcessesAudit:
                     try:
                         val, _ = winreg.QueryValueEx(key, vname)
                         if isinstance(val, str):
+                            allowed_defaults = (
+                                self._WINLOGON_DEFAULTS | {"cmd.exe", "cmd"}
+                                if (on_server_core and vname == "Shell")
+                                else self._WINLOGON_DEFAULTS
+                            )
                             for part in val.split(","):
                                 exe = self._extract_exec_name(part)
-                                if exe and exe not in self._WINLOGON_DEFAULTS:
+                                if exe and exe not in allowed_defaults:
                                     winlogon_execs.add(exe)
                     except OSError:
                         continue
@@ -493,6 +573,54 @@ class SuspiciousProcessesAudit:
                 continue
 
         return run_execs, runonce_execs, winlogon_execs, startup_execs, ifeo_execs
+
+    def _preload_windows_scheduled_tasks(self) -> dict[str, list[str]]:
+        """Map scheduled-task executable names to their Task Scheduler URIs."""
+        scheduled_execs: dict[str, list[str]] = {}
+        res = run_command_result(
+            ["schtasks.exe", "/query", "/xml", "ONE"],
+            timeout=self.timeout,
+        )
+        if res is None or res[0] != 0 or not res[1]:
+            return scheduled_execs
+        xml_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", res[1])
+        try:
+            root = ET.fromstring(xml_text)
+            for task_elem in root.iter():
+                if task_elem.tag.rsplit("}", 1)[-1] != "Task":
+                    continue
+                task_uri = ""
+                for sub in task_elem.iter():
+                    if sub.tag.rsplit("}", 1)[-1] == "URI" and sub.text and sub.text.strip():
+                        task_uri = sub.text.strip()
+                        break
+                for sub in task_elem.iter():
+                    if sub.tag.rsplit("}", 1)[-1] == "Command" and sub.text:
+                        exe_name = self._extract_exec_name(sub.text)
+                        if exe_name:
+                            bucket = scheduled_execs.setdefault(exe_name, [])
+                            if task_uri and task_uri not in bucket:
+                                bucket.append(task_uri)
+        except ET.ParseError:
+            for task_m in re.finditer(
+                r"<Task\b[^>]*>(.*?)</Task>",
+                xml_text,
+                re.IGNORECASE | re.DOTALL,
+            ):
+                block = task_m.group(1)
+                uri_m = re.search(r"<URI\b[^>]*>(.*?)</URI>", block, re.IGNORECASE | re.DOTALL)
+                task_uri = html.unescape(uri_m.group(1)).strip() if uri_m else ""
+                for match in re.finditer(
+                    r"<Command\b[^>]*>(.*?)</Command>",
+                    block,
+                    re.IGNORECASE | re.DOTALL,
+                ):
+                    exe_name = self._extract_exec_name(html.unescape(match.group(1)))
+                    if exe_name:
+                        bucket = scheduled_execs.setdefault(exe_name, [])
+                        if task_uri and task_uri not in bucket:
+                            bucket.append(task_uri)
+        return scheduled_execs
 
     def _preload_posix_persistence(self):
         """Read-only persistence discovery for Linux (cron/autostart/systemd) and macOS (LaunchAgents)."""
@@ -691,35 +819,12 @@ class SuspiciousProcessesAudit:
             return results
 
         if self.system == "Windows":
-            if not find_powershell():
-                return results
-            script = (
-                "$paths = $env:SECUDITOR_SIG_PATHS | ConvertFrom-Json; "
-                "$out = @{}; "
-                "foreach ($p in @($paths)) { "
-                "  try { "
-                "    $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop; "
-                "    $signer = if ($s.SignerCertificate) { [string]$s.SignerCertificate.Subject } else { '' }; "
-                "    $out[$p] = @{ Status = [string]$s.Status; Signer = $signer } "
-                "  } catch { "
-                "    $out[$p] = @{ Status = 'Unknown'; Signer = '' } "
-                "  } "
-                "}; "
-                "$out | ConvertTo-Json -Depth 3 -Compress"
-            )
-            data = run_powershell(
-                script,
-                timeout=max(self.timeout, 12.0),
-                parse_json=True,
-                extra_env={"SECUDITOR_SIG_PATHS": json.dumps(unique_paths)},
-            )
-            if isinstance(data, dict):
-                for p, info in data.items():
-                    if isinstance(info, dict):
-                        results[os.path.normcase(p)] = (
-                            str(info.get("Status") or "Unknown"),
-                            str(info.get("Signer") or ""),
-                        )
+            for p in unique_paths:
+                sig_info = verify_authenticode_native(p)
+                results[os.path.normcase(p)] = (
+                    str(sig_info.get("status") or "Unknown"),
+                    str(sig_info.get("signer") or "").strip(),
+                )
             return results
 
         if self.system == "Darwin" and shutil.which("codesign"):
@@ -820,9 +925,12 @@ class SuspiciousProcessesAudit:
             run_execs, runonce_execs, winlogon_execs, startup_execs, ifeo_execs = (
                 self._preload_windows_persistence()
             )
+            scheduled_execs = self._preload_windows_scheduled_tasks()
             posix_persisted = set()
         else:
-            run_execs = runonce_execs = winlogon_execs = startup_execs = ifeo_execs = set()
+            run_execs = {}
+            runonce_execs = winlogon_execs = startup_execs = ifeo_execs = set()
+            scheduled_execs = {}
             posix_persisted = self._preload_posix_persistence()
 
         drive_cache: dict[str, bool] = {}
@@ -841,7 +949,8 @@ class SuspiciousProcessesAudit:
                 if not pname:
                     continue
                 pname_stem = self._strip_extension(pname)
-                cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+                raw_cmdline = " ".join(proc.info.get("cmdline") or [])
+                cmdline = raw_cmdline.lower()
 
                 path = None
                 deleted_binary = False
@@ -886,13 +995,27 @@ class SuspiciousProcessesAudit:
                 matched_cmds = [pat for pat, rx in cmd_patterns if rx.search(cmdline)]
                 if matched_cmds:
                     risk += 20
-                    reasons.append(f"Suspicious cmdline ({', '.join(matched_cmds[:3])})")
+                    cmd_preview = self._format_cmdline_preview(raw_cmdline)
+                    pat_text = ", ".join(matched_cmds[:3])
+                    reasons.append(
+                        f"Suspicious cmdline ({pat_text}): {cmd_preview}"
+                        if cmd_preview
+                        else f"Suspicious cmdline ({pat_text})"
+                    )
 
                 # 4. Parent process anomalies
+                parent_info = None
                 try:
                     parent = proc.parent()
                     if parent:
                         parent_name = (parent.name() or "").lower()
+                        if parent_name:
+                            parent_pid = getattr(parent, "pid", None)
+                            parent_info = (
+                                f"{parent_name} [PID {parent_pid}]"
+                                if parent_pid is not None
+                                else parent_name
+                            )
                         bad_parents = suspicious_parents.get(pname, ())
                         if (
                             parent_name in bad_parents
@@ -915,9 +1038,34 @@ class SuspiciousProcessesAudit:
 
                 # 5. Persistence correlation
                 if is_win:
+                    if pname in scheduled_execs or pname_stem in scheduled_execs:
+                        risk += 10
+                        task_uris = (
+                            (scheduled_execs.get(pname) or scheduled_execs.get(pname_stem) or [])
+                            if isinstance(scheduled_execs, dict)
+                            else []
+                        )
+                        if task_uris:
+                            shown_tasks = ", ".join(task_uris[:2])
+                            if len(task_uris) > 2:
+                                shown_tasks += f", +{len(task_uris) - 2} more"
+                            reasons.append(f"Found in scheduled tasks ({shown_tasks})")
+                        else:
+                            reasons.append("Found in scheduled tasks")
                     if pname in run_execs or pname_stem in run_execs:
                         risk += 10
-                        reasons.append("Found in registry Run keys")
+                        run_labels = (
+                            (run_execs.get(pname) or run_execs.get(pname_stem) or [])
+                            if isinstance(run_execs, dict)
+                            else []
+                        )
+                        if run_labels:
+                            shown_runs = ", ".join(run_labels[:2])
+                            if len(run_labels) > 2:
+                                shown_runs += f", +{len(run_labels) - 2} more"
+                            reasons.append(f"Found in registry Run keys ({shown_runs})")
+                        else:
+                            reasons.append("Found in registry Run keys")
                     startup_src = []
                     if pname in startup_execs or pname_stem in startup_execs:
                         startup_src.append("Startup")
@@ -985,10 +1133,16 @@ class SuspiciousProcessesAudit:
                 in_suspicious_loc = False
                 if path and not is_system_path:
                     path_cmp = (norm_path or path).lower()
-                    if any(loc in path_cmp for loc in suspicious_locations):
+                    matched_loc = next(
+                        (loc for loc in suspicious_locations if loc in path_cmp),
+                        None,
+                    )
+                    if matched_loc:
                         in_suspicious_loc = True
                         risk += 10
-                        reasons.append("Executable in suspicious location")
+                        reasons.append(
+                            f"Executable in suspicious location ({matched_loc})"
+                        )
 
                 # 9. Typosquatting / double extension
                 if not is_system_path and pname not in known_system:
@@ -1003,9 +1157,31 @@ class SuspiciousProcessesAudit:
 
                 # 10. Child fan-out
                 try:
-                    if len(proc.children()) > 3:
+                    children = proc.children()
+                    if len(children) > 3:
                         risk += 10
-                        reasons.append("Multiple child processes")
+                        child_counts: dict[str, int] = {}
+                        for ch in children:
+                            try:
+                                cname = (ch.name() or "").lower()
+                            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                                cname = ""
+                            if cname:
+                                child_counts[cname] = child_counts.get(cname, 0) + 1
+                        if child_counts:
+                            ranked = sorted(
+                                child_counts.items(), key=lambda x: (-x[1], x[0])
+                            )
+                            parts = [
+                                f"{n} x{c}" if c > 1 else n for n, c in ranked[:3]
+                            ]
+                            if len(ranked) > 3:
+                                parts.append(f"+{len(ranked) - 3} more")
+                            reasons.append(
+                                f"Multiple child processes ({len(children)}: {', '.join(parts)})"
+                            )
+                        else:
+                            reasons.append(f"Multiple child processes ({len(children)})")
                 except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                     pass
 
@@ -1088,8 +1264,28 @@ class SuspiciousProcessesAudit:
                             reasons.append("Outbound traffic detected")
                         has_traffic = True
                     if matched_cmds or has_traffic:
+                        lolbin_triggers = []
+                        if matched_cmds:
+                            lolbin_triggers.append(
+                                f"cmdline [{', '.join(matched_cmds[:2])}]"
+                            )
+                        if "Inbound + outbound communications" in reasons:
+                            lolbin_triggers.append("inbound + outbound traffic")
+                        elif "Inbound traffic detected" in reasons:
+                            lolbin_triggers.append("inbound traffic")
+                        elif "Outbound traffic detected" in reasons:
+                            lolbin_triggers.append("outbound traffic")
+                        lolbin_parts = [pname]
+                        if lolbin_triggers:
+                            lolbin_parts.append(
+                                f"trigger: {' + '.join(lolbin_triggers)}"
+                            )
+                        if parent_info:
+                            lolbin_parts.append(f"parent: {parent_info}")
                         risk += 20
-                        reasons.append("Potential LOLBin execution")
+                        reasons.append(
+                            f"Potential LOLBin execution ({'; '.join(lolbin_parts)})"
+                        )
 
                 # Keep candidate for Pass 2 if preliminary score can plausibly cross threshold
                 if risk >= 20:
@@ -1153,24 +1349,46 @@ class SuspiciousProcessesAudit:
                 else:
                     reasons.append("Elevated process")
 
-            # Candidate-only loaded module & entropy checks for non-valid-signed processes
+            # Candidate-only loaded module, uptime, size & entropy checks for non-valid-signed processes
             if sig_status != "Valid":
+                try:
+                    ct = proc.create_time()
+                    uptime = time.time() - ct
+                    if 0 <= uptime < 120:
+                        risk += 10
+                        reasons.append(
+                            f"Recently spawned process (uptime: {int(uptime)}s)"
+                        )
+                except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
+                    pass
+
                 mod_anomalies = self._module_anomalies(proc, suspicious_locations)
                 if mod_anomalies:
                     risk += 10
                     reasons.append(f"Module anomalies ({', '.join(mod_anomalies)})")
 
                 if path and not is_system_path and not cand["is_cloud"]:
+                    try:
+                        if os.path.isfile(path):
+                            exe_size = os.path.getsize(path)
+                            if exe_size < 50_000:
+                                risk += 10
+                                reasons.append(
+                                    f"Suspiciously small executable ({exe_size / 1024:.1f} KB)"
+                                )
+                    except OSError:
+                        pass
+
                     ent = self._file_entropy(path)
                     if ent is not None and ent >= 7.5:
                         risk += 10
                         reasons.append(f"High entropy ({ent:.2f})")
 
-            # Native OS system process risk reduction
+            # Native OS system process risk reduction (never discount abused LOLBins)
             if pid in self._SPECIAL_SYSTEM_PIDS:
                 risk = max(risk - 20, 0)
                 reasons.append("Special system process")
-            elif pname in known_system and is_system_path:
+            elif pname in known_system and pname not in lolbins and is_system_path:
                 if not is_win or (sig_status == "Valid" and "microsoft" in signer.lower()):
                     risk = max(risk - 20, 0)
                     reasons.append("Verified system process")

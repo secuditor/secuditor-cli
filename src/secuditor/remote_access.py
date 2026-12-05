@@ -14,6 +14,8 @@ import psutil
 from ._utils import (
     _system_exe,
     find_powershell,
+    is_domain_controller,
+    is_windows_server,
     read_registry_value,
     run_command,
     run_command_result,
@@ -221,12 +223,15 @@ class RemoteAccessAudit:
         return True
 
     @staticmethod
-    def _assess_winrm_risk(service, listeners, auth, encrypted):
+    def _assess_winrm_risk(service, listeners, auth, encrypted, ports=None):
         if not service.get("running"):
             return "None"
         if auth.get("Basic"):
             return "Critical"
-        if listeners.get("http") and not encrypted:
+        http_active = bool(listeners.get("http")) or (
+            bool(listeners.get("unknown")) and bool(ports) and (5985 in ports)
+        )
+        if http_active and not encrypted:
             return "High"
         if listeners.get("http") and listeners.get("https"):
             return "Medium"
@@ -235,7 +240,7 @@ class RemoteAccessAudit:
         return "Medium"
 
     @staticmethod
-    def _winrm_verdict(service, listeners, ports, risk):
+    def _winrm_verdict(service, listeners, ports, risk, encrypted=None):
         status = str(service.get("status") or "Unknown").lower()
         if status == "unknown":
             return "Unknown"
@@ -246,6 +251,10 @@ class RemoteAccessAudit:
             if not service.get("running") and not ports:
                 return "Enabled, Low Risk (No port listeners)"
             if 5985 in ports:
+                if risk in ("High", "Critical") or encrypted is False:
+                    return "Enabled, High Risk (HTTP listener on 5985)"
+                if is_windows_server():
+                    return "Enabled, Moderate Risk (Server default HTTP 5985, encrypted)"
                 return "Enabled, High Risk (HTTP listener on 5985)"
             if 5986 in ports:
                 return "Enabled, Moderate Risk (HTTPS listener on 5986)"
@@ -344,8 +353,11 @@ class RemoteAccessAudit:
                     ("szName", wintypes.WCHAR * 248),
                 ]
 
-            bth = ctypes.WinDLL(_system_exe("bthprops.cpl"))
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            bth_path = _system_exe("bthprops.cpl")
+            if not os.path.isabs(bth_path) or not os.path.isfile(bth_path):
+                raise OSError("bthprops.cpl not present in System32")
+            bth = ctypes.WinDLL(bth_path)
+            k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
             k32.CloseHandle.restype = wintypes.BOOL
 
@@ -661,10 +673,14 @@ class RemoteAccessAudit:
         ):
             return "Enabled, Potentially Dangerous (Insecure SMB service settings)"
 
+        client_signing = data.get("ClientSigningRequired")
         if bool(cfg.get("RequireSecuritySignature")) or bool(
             cfg.get("EncryptData")
         ):
             return "Enabled, Low Risk (Signing/Encryption enforced)"
+
+        if client_signing is True:
+            return "Enabled, Moderate Risk (Server signing optional; Client signing enforced)"
 
         return "Enabled, Moderate Risk (Signing/Encryption not required)"
 
@@ -676,7 +692,8 @@ class RemoteAccessAudit:
             "AllowOnlineID",
         )
         if val is None:
-            return "Enabled, Default (Not configured; allows online IDs)"
+            # Windows 10/11 & Server 2025 OS default when AllowOnlineID is absent is Disabled
+            return "Disabled (Default)"
         try:
             allow = int(val)
             if allow == 0:
@@ -859,40 +876,61 @@ class RemoteAccessAudit:
             "Bluetooth": "Unknown",
         }
 
-        # 1. Remote Desktop (RDP)
-        f_deny = read_registry_value(
-            "HKLM",
-            r"SYSTEM\CurrentControlSet\Control\Terminal Server",
-            "fDenyTSConnections",
+        # 1. Remote Desktop (RDP, honoring Group Policy overrides first)
+        ts_gpo_path = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+        ts_local_path = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+        ts_rdp_tcp_path = (
+            r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
         )
+
+        def _read_ts_val(val_name, local_path):
+            gpo_val = read_registry_value("HKLM", ts_gpo_path, val_name)
+            if gpo_val is not None:
+                return gpo_val, True
+            loc_val = read_registry_value("HKLM", local_path, val_name)
+            return loc_val, False
+
+        f_deny, deny_from_gpo = _read_ts_val("fDenyTSConnections", ts_local_path)
         if f_deny is None:
             result["Remote Desktop"] = "Disabled"
-        elif f_deny == 0:
-            nla = read_registry_value(
-                "HKLM",
-                r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
-                "UserAuthentication",
-            )
-            min_enc = read_registry_value(
-                "HKLM",
-                r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
-                "MinEncryptionLevel",
-            )
-            if nla is not None and min_enc is not None:
-                if int(nla) == 1 and int(min_enc) >= 2:
+        else:
+            try:
+                f_deny_int = int(f_deny)
+            except (TypeError, ValueError):
+                f_deny_int = 1
+            if f_deny_int != 0:
+                result["Remote Desktop"] = (
+                    "Disabled (Group Policy)" if deny_from_gpo else "Disabled"
+                )
+            else:
+                nla, nla_gpo = _read_ts_val("UserAuthentication", ts_rdp_tcp_path)
+                min_enc, enc_gpo = _read_ts_val("MinEncryptionLevel", ts_rdp_tcp_path)
+                sec_layer, _ = _read_ts_val("SecurityLayer", ts_rdp_tcp_path)
+                from_gpo = deny_from_gpo or nla_gpo or enc_gpo
+
+                if nla is None and min_enc is None:
                     result["Remote Desktop"] = (
-                        "Enabled, Low Risk (Default settings)"
+                        "Enabled, Potentially Exposed (Configuration missing or insecure)"
                     )
                 else:
-                    result["Remote Desktop"] = (
-                        "Enabled, Potentially Exposed (Without NLA or weak encryption)"
-                    )
-            else:
-                result["Remote Desktop"] = (
-                    "Enabled, Potentially Exposed (Configuration missing or insecure)"
-                )
-        else:
-            result["Remote Desktop"] = "Disabled"
+                    try:
+                        nla_ok = (int(nla) == 1) if nla is not None else False
+                        enc_ok = (int(min_enc) >= 2) if min_enc is not None else True
+                        layer_ok = (
+                            (int(sec_layer) != 0) if sec_layer is not None else True
+                        )
+                    except (TypeError, ValueError):
+                        nla_ok = enc_ok = layer_ok = False
+                    if nla_ok and enc_ok and layer_ok:
+                        result["Remote Desktop"] = (
+                            "Enabled, Low Risk (Group Policy)"
+                            if from_gpo
+                            else "Enabled, Low Risk (Default settings)"
+                        )
+                    else:
+                        result["Remote Desktop"] = (
+                            "Enabled, Potentially Exposed (Without NLA or weak encryption)"
+                        )
 
         # 2. Remote Registry
         rr_qc = self._run_raw(["sc.exe", "qc", "RemoteRegistry"]).lower()
@@ -942,18 +980,31 @@ class RemoteAccessAudit:
         winrm_auth = self._windows_winrm_auth()
         winrm_enc = self._windows_winrm_encrypted()
         winrm_risk = self._assess_winrm_risk(
-            winrm_svc, winrm_listeners, winrm_auth, winrm_enc
+            winrm_svc, winrm_listeners, winrm_auth, winrm_enc, ports=winrm_ports
         )
         result["WinRM"] = self._winrm_verdict(
-            winrm_svc, winrm_listeners, winrm_ports, winrm_risk
+            winrm_svc,
+            winrm_listeners,
+            winrm_ports,
+            winrm_risk,
+            encrypted=winrm_enc,
         )
 
+        server_default_safe = (
+            is_windows_server()
+            and not winrm_auth.get("Basic")
+            and bool(winrm_enc)
+        )
         if winrm_svc.get("status") == "Unknown":
             result["PowerShell Remoting"] = "Unknown"
         elif winrm_svc.get("status") != "Enabled" or not winrm_svc.get("running"):
             result["PowerShell Remoting"] = "Disabled"
         elif winrm_listeners.get("http") or winrm_listeners.get("https"):
-            result["PowerShell Remoting"] = "Enabled, Potentially Dangerous"
+            result["PowerShell Remoting"] = (
+                "Enabled, Moderate Risk (Server default)"
+                if server_default_safe
+                else "Enabled, Potentially Dangerous"
+            )
         elif winrm_listeners.get("unknown"):
             allow_shell = None
             for reg_path in (
@@ -970,7 +1021,11 @@ class RemoteAccessAudit:
             if allow_shell == 0:
                 result["PowerShell Remoting"] = "Disabled"
             elif winrm_ports:
-                result["PowerShell Remoting"] = "Enabled, Potentially Dangerous"
+                result["PowerShell Remoting"] = (
+                    "Enabled, Moderate Risk (Server default)"
+                    if server_default_safe
+                    else "Enabled, Potentially Dangerous"
+                )
             else:
                 result["PowerShell Remoting"] = "Unknown"
         else:
@@ -1018,10 +1073,85 @@ class RemoteAccessAudit:
                 else "Disabled"
             )
 
-        # 7. SMB2
-        result["SMB2"] = self._evaluate_smb2_service_verdict(
-            ps_data.get("smb2")
+        # 7. SMB2 (with non-admin registry fallback + SMB Client signing check)
+        smb2_data = ps_data.get("smb2")
+        smb2_data = dict(smb2_data) if isinstance(smb2_data, dict) else {}
+        if not isinstance(smb2_data.get("Service"), dict):
+            try:
+                if hasattr(psutil, "win_service_get"):
+                    lm_svc = psutil.win_service_get("LanmanServer")
+                    smb2_data["Service"] = {
+                        "Status": str(lm_svc.status() or ""),
+                        "StartType": str(lm_svc.start_type() or ""),
+                    }
+            except Exception:
+                pass
+
+        cfg_obj = smb2_data.get("Config")
+        if not isinstance(cfg_obj, dict) or cfg_obj.get("EnableSMB2Protocol") is None:
+            srv_params = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters"
+            smb2_val = read_registry_value("HKLM", srv_params, "SMB2")
+            req_sig = read_registry_value(
+                "HKLM", srv_params, "RequireSecuritySignature"
+            )
+            enc_data = read_registry_value("HKLM", srv_params, "EncryptData")
+            rej_unenc = read_registry_value(
+                "HKLM", srv_params, "RejectUnencryptedAccess"
+            )
+            dis_strict = read_registry_value(
+                "HKLM", srv_params, "DisableStrictNameChecking"
+            )
+            null_shares = read_registry_value(
+                "HKLM", srv_params, "NullSessionShares"
+            )
+            restrict_null = read_registry_value(
+                "HKLM", srv_params, "restrictnullsessaccess"
+            )
+            if smb2_data.get("RestrictNullSessAccess") is None and restrict_null is not None:
+                smb2_data["RestrictNullSessAccess"] = restrict_null
+            if smb2_data.get("Service"):
+                try:
+                    smb2_data["Config"] = {
+                        "EnableSMB2Protocol": (
+                            True if smb2_val is None else (int(smb2_val) != 0)
+                        ),
+                        "RequireSecuritySignature": (
+                            bool(int(req_sig))
+                            if req_sig is not None
+                            else is_domain_controller()
+                        ),
+                        "EncryptData": (
+                            bool(int(enc_data)) if enc_data is not None else False
+                        ),
+                        "RejectUnencryptedAccess": (
+                            True if rej_unenc is None else bool(int(rej_unenc))
+                        ),
+                        "EnableStrictNameChecking": (
+                            True if dis_strict is None else (int(dis_strict) == 0)
+                        ),
+                        "EnableAuthenticateUserSharing": False,
+                        "NullSessionShares": (
+                            null_shares if null_shares is not None else []
+                        ),
+                    }
+                except (TypeError, ValueError):
+                    pass
+
+        # SMB Client signing (default-on in Win11 24H2-26H & Server 2025, Build >= 26100)
+        cli_req_sig = read_registry_value(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters",
+            "RequireSecuritySignature",
         )
+        if cli_req_sig is not None:
+            try:
+                smb2_data["ClientSigningRequired"] = bool(int(cli_req_sig))
+            except (TypeError, ValueError):
+                pass
+        elif os_build >= 26100:
+            smb2_data["ClientSigningRequired"] = True
+
+        result["SMB2"] = self._evaluate_smb2_service_verdict(smb2_data)
 
         # 8. FTP Service
         result["FTP Service"] = self._windows_ftp_service()

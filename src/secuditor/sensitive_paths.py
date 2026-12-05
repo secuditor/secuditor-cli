@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import stat
+import sys
 import time
 
 __all__ = ["SensitivePaths", "SensitivePathsAudit"]
@@ -37,12 +38,18 @@ class SensitivePathsAudit:
         "pip-",
         "npm-",
         "yarn-",
+        "pnpm-",
+        "nugetscratch",
+        "scoped_dir",
+        "msedge_",
+        "chrome_",
+        "crashpad",
         "go-build",
         "jest_",
         "cargo-",
         "_mei",
     )
-    _PY_TEMPFILE_DIR_RE = re.compile(r"^tmp[a-z0-9_]{8}$", re.IGNORECASE)
+    _PY_TEMPFILE_DIR_RE = re.compile(r"^tmp[a-z0-9_]{6,10}$", re.IGNORECASE)
     _TEMP_DIR_MARKERS = (
         "/appdata/local/temp",
         "/windows/temp",
@@ -50,8 +57,23 @@ class SensitivePathsAudit:
         "/tmp",
         "/var/tmp",
     )
-    _TEMP_NOISY_EXTS = {".db", ".sqlite", ".sqlite3", ".bak", ".dmp"}
+    _TEMP_NOISY_EXTS = {".db", ".sqlite", ".sqlite3", ".bak", ".bkp", ".bkf", ".dmp"}
     _MAX_LOW_DB_PER_DIR = 5
+    _PUBLIC_CERT_BUNDLE_NAMES = frozenset({
+        "cacert.pem",
+        "ca-bundle.pem",
+        "cert.pem",
+        "roots.pem",
+        "curl-ca-bundle.pem",
+    })
+    _SYSVOL_GPP_FILES = frozenset({
+        "groups.xml",
+        "services.xml",
+        "scheduledtasks.xml",
+        "printers.xml",
+        "drives.xml",
+        "datasources.xml",
+    })
 
     _WEBROOT_MARKERS = (
         "/inetpub/wwwroot",
@@ -253,12 +275,12 @@ class SensitivePathsAudit:
         r"{sysdrive}Windows\Temp",
         r"{sysdrive}Users\*\AppData\Local\Temp",
         r"{sysdrive}Temp",
-        r"{sysdrive}inetpub\wwwroot",
+        r"{drive}inetpub\wwwroot",
         r"{sysdrive}xampp\htdocs",
         r"{sysdrive}wamp*\www",
         r"{sysdrive}Program Files\Apache*\htdocs",
         r"{sysdrive}nginx\html",
-        r"{sysdrive}inetpub\logs\LogFiles",
+        r"{drive}inetpub\logs\LogFiles",
         r"{sysdrive}Windows\Logs",
         r"{sysdrive}Windows\System32\LogFiles",
     )
@@ -562,7 +584,7 @@ class SensitivePathsAudit:
                     ACCESS_DENIED_OBJECT_ACE_TYPE,
                 }
 
-                denied_sids = set()
+                denied_masks = {}
                 exposed_label = None
                 shared_label = None
 
@@ -582,6 +604,13 @@ class SensitivePathsAudit:
                         continue
                     if ace_type not in allow_types and ace_type not in deny_types:
                         continue
+
+                    if header.AceSize < 8:
+                        continue
+                    ace_mask = ctypes.cast(
+                        ctypes.c_void_p(ace_ptr.value + 4),
+                        ctypes.POINTER(wintypes.DWORD),
+                    ).contents.value
 
                     if ace_type in object_types:
                         obj_flags = ctypes.cast(
@@ -617,10 +646,14 @@ class SensitivePathsAudit:
                     if not sid_str:
                         continue
 
+                    data_bits = SensitivePathsAudit._ace_data_bits(ace_mask)
                     if ace_type in deny_types:
-                        denied_sids.add(sid_str)
+                        denied_masks[sid_str] = (
+                            denied_masks.get(sid_str, 0) | data_bits
+                        )
                         continue
-                    if sid_str in denied_sids:
+                    effective_bits = data_bits & ~denied_masks.get(sid_str, 0)
+                    if not effective_bits:
                         continue
 
                     if sid_str == "S-1-1-0":
@@ -642,6 +675,48 @@ class SensitivePathsAudit:
                     LocalFree(sd_ptr)
         except Exception:
             return "private", "Private"
+
+    @staticmethod
+    def _ace_data_bits(raw_mask):
+        """Extract file read/write/append data access bits from a Win32 ACCESS_MASK."""
+        m = int(raw_mask) & 0xFFFFFFFF
+        bits = m & 0x00000007  # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4)
+        if m & 0x10000000:     # GENERIC_ALL
+            bits |= 0x00000007
+        if m & 0x80000000:     # GENERIC_READ
+            bits |= 0x00000001
+        if m & 0x40000000:     # GENERIC_WRITE
+            bits |= 0x00000006
+        return bits
+
+    @classmethod
+    def _is_public_only_pem(cls, path):
+        """Return True for public CA bundles or .pem files with only public certs/keys (no PRIVATE KEY)."""
+        base_l = os.path.basename(path).lower()
+        if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
+            return True
+        try:
+            file_size = os.path.getsize(path)
+            with open(path, "rb") as fp:
+                head = fp.read(262144)
+                tail = b""
+                if file_size > 262144:
+                    fp.seek(max(0, file_size - 65536))
+                    tail = fp.read(65536)
+            sample = (head + b"\n" + tail).upper()
+            if b"PRIVATE KEY" in sample:
+                return False
+            if (
+                b"BEGIN CERTIFICATE" in sample
+                or b"BEGIN TRUSTED CERTIFICATE" in sample
+                or b"BEGIN X509 CERTIFICATE" in sample
+                or b"BEGIN PUBLIC KEY" in sample
+                or b"BEGIN RSA PUBLIC KEY" in sample
+            ):
+                return True
+        except (PermissionError, FileNotFoundError, OSError):
+            return False
+        return False
 
     @staticmethod
     def _inspect_posix_permissions(path):
@@ -742,10 +817,14 @@ class SensitivePathsAudit:
 
         note = (rdp_info or {}).get("note") or ""
 
+        is_os_log_db = category == "Database & Backup" and (
+            "/windows/system32/logfiles/" in path_norm
+            or "/windows/logs/" in path_norm
+        )
         if acl_level == "exposed" or (rdp_info and rdp_info.get("has_password")):
             risk = "High"
         elif acl_level == "shared":
-            risk = "Medium"
+            risk = "Low" if is_os_log_db else "Medium"
         elif (
             category == "Credentials & Keys"
             or ext_l == ".env"
@@ -769,6 +848,10 @@ class SensitivePathsAudit:
         if base_l in self._KNOWN_BENIGN_FILES:
             return None
 
+        _, ext_l = os.path.splitext(base_l)
+        if ext_l == ".pem" and self._is_public_only_pem(path):
+            return None
+
         rdp_info = None
         if base_l.endswith(".rdp"):
             rdp_info = self._inspect_rdp_file(path)
@@ -776,7 +859,6 @@ class SensitivePathsAudit:
                 return None
 
         acl_level, acl_label = self.inspect_acl(path)
-        _, ext_l = os.path.splitext(base_l)
         if in_temp and ext_l in self._TEMP_NOISY_EXTS and acl_level == "private":
             return None
 
@@ -793,6 +875,73 @@ class SensitivePathsAudit:
             finding["note"] = note
         return finding
 
+    def _scan_target_directory(self, root_dir, max_depth=3, max_files=500):
+        """Bounded, cycle-safe scan for configured directory targets (e.g., SYSVOL, inetpub\\wwwroot)."""
+        findings = []
+        visited_real = set()
+        scanned_files = [0]
+        base_patterns = self._SENSITIVE_PATTERNS
+        webroot_patterns = self._WEBROOT_SENSITIVE_PATTERNS
+        root_norm = os.path.abspath(root_dir).replace("\\", "/").rstrip("/").lower()
+        is_sysvol = "/sysvol" in root_norm
+        effective_max_depth = max(max_depth, 7) if is_sysvol else max_depth
+        is_webroot = any(
+            root_norm.endswith(m) or (m + "/") in root_norm
+            for m in self._WEBROOT_MARKERS
+        )
+        active_patterns = (
+            (base_patterns + webroot_patterns) if is_webroot else base_patterns
+        )
+
+        def _walk(cur_dir, depth):
+            if depth > effective_max_depth or scanned_files[0] >= max_files:
+                return
+            try:
+                real_cur = os.path.normcase(os.path.realpath(cur_dir))
+            except OSError:
+                return
+            if real_cur in visited_real:
+                return
+            visited_real.add(real_cur)
+            try:
+                with os.scandir(cur_dir) as entries:
+                    for entry in entries:
+                        if scanned_files[0] >= max_files:
+                            return
+                        try:
+                            path = entry.path
+                            name_l = entry.name.lower()
+                            is_junc = self._is_symlink_or_junction(entry)
+                            if is_junc and not (
+                                is_sysvol
+                                and depth <= 1
+                                and name_l in ("domain", "sysvol")
+                            ):
+                                continue
+                            if entry.is_file(follow_symlinks=False):
+                                scanned_files[0] += 1
+                                if name_l in self._KNOWN_BENIGN_FILES:
+                                    continue
+                                matched = (
+                                    is_sysvol and name_l in self._SYSVOL_GPP_FILES
+                                ) or any(
+                                    fnmatch.fnmatch(name_l, pat)
+                                    for pat in active_patterns
+                                )
+                                if matched:
+                                    item = self._evaluate_match(path)
+                                    if item is not None:
+                                        findings.append(item)
+                            elif entry.is_dir(follow_symlinks=is_junc):
+                                _walk(path, depth + 1)
+                        except (PermissionError, FileNotFoundError, OSError):
+                            continue
+            except (PermissionError, FileNotFoundError, OSError):
+                return
+
+        _walk(root_dir, 0)
+        return findings
+
     def check_sensitive_targets(self):
         """Evaluate known OS-specific sensitive target paths."""
         results = []
@@ -803,6 +952,9 @@ class SensitivePathsAudit:
 
             for match in matches:
                 if not os.path.exists(match):
+                    continue
+                if os.path.isdir(match):
+                    results.extend(self._scan_target_directory(match))
                     continue
                 item = self._evaluate_match(match)
                 if item is not None:
@@ -829,6 +981,11 @@ class SensitivePathsAudit:
 
         base_patterns = self._SENSITIVE_PATTERNS
         webroot_patterns = self._WEBROOT_SENSITIVE_PATTERNS
+        meipass_norm = (
+            os.path.normcase(os.path.abspath(sys._MEIPASS))
+            if hasattr(sys, "_MEIPASS") and sys._MEIPASS
+            else None
+        )
         deadline = time.monotonic() + self.time_budget
         visited_files = 0
         scan_limited = False
@@ -901,6 +1058,8 @@ class SensitivePathsAudit:
                                             found.append(item)
                                         break
                             elif entry.is_dir(follow_symlinks=False):
+                                if meipass_norm and os.path.normcase(os.path.abspath(path)) == meipass_norm:
+                                    continue
                                 if name_l in self._SKIP_DIRS:
                                     continue
                                 if in_temp and _is_ephemeral_temp_subdir(name_l):
@@ -919,25 +1078,33 @@ class SensitivePathsAudit:
 
         expanded_dirs = []
         seen_dirs = set()
+        fixed_drives = self._get_fixed_drives() if self.system == "Windows" else [sys_drive]
         for raw_base in search_dirs:
             if not raw_base:
                 continue
-            base = (
-                raw_base.format(sysdrive=sys_drive, drive=sys_drive)
-                if "{" in raw_base
-                else raw_base
-            )
-            candidates = (
-                glob.glob(base) if ("*" in base or "?" in base) else [base]
-            )
-            for candidate in candidates:
-                if os.path.isdir(candidate) and not self._is_symlink_or_junction(
-                    candidate
-                ):
-                    norm_dir = os.path.normcase(os.path.abspath(candidate))
-                    if norm_dir not in seen_dirs:
-                        seen_dirs.add(norm_dir)
-                        expanded_dirs.append(candidate)
+            if "{drive}" in raw_base:
+                formatted_bases = [
+                    raw_base.format(sysdrive=sys_drive, drive=drv)
+                    for drv in fixed_drives
+                ]
+            elif "{" in raw_base:
+                formatted_bases = [
+                    raw_base.format(sysdrive=sys_drive, drive=sys_drive)
+                ]
+            else:
+                formatted_bases = [raw_base]
+            for base in formatted_bases:
+                candidates = (
+                    glob.glob(base) if ("*" in base or "?" in base) else [base]
+                )
+                for candidate in candidates:
+                    if os.path.isdir(candidate) and not self._is_symlink_or_junction(
+                        candidate
+                    ):
+                        norm_dir = os.path.normcase(os.path.abspath(candidate))
+                        if norm_dir not in seen_dirs:
+                            seen_dirs.add(norm_dir)
+                            expanded_dirs.append(candidate)
 
         for target_dir in expanded_dirs:
             if scan_limited:

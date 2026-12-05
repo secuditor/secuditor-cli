@@ -4,9 +4,12 @@
 
 import hashlib
 import json
+import os
+import platform
 import re
 import socket
 import ssl
+from urllib.parse import urlparse
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -181,17 +184,165 @@ class SSLInterceptionAudit:
                     return tok
         return None
 
+    class _ProxyAuthRequiredError(Exception):
+        pass
+
+    @staticmethod
+    def _parse_proxy_host_port(raw_proxy: str):
+        """Extract (host, port) for HTTPS from an env, WinINet, WinHTTP, or OS proxy string."""
+        if not raw_proxy:
+            return None
+        text = str(raw_proxy).strip()
+        if not text:
+            return None
+        chosen = None
+        if "=" in text and "://" not in text:
+            parts = {}
+            for seg in text.split(";"):
+                if "=" in seg:
+                    k, v = seg.split("=", 1)
+                    parts[k.strip().lower()] = v.strip()
+            chosen = parts.get("https") or parts.get("http")
+        else:
+            chosen = text.split(";")[0].strip()
+        if not chosen:
+            return None
+        if "://" not in chosen:
+            chosen = f"http://{chosen}"
+        try:
+            u = urlparse(chosen)
+            if u.hostname:
+                return u.hostname, int(u.port or 8080)
+        except Exception:
+            return None
+        return None
+
+    @classmethod
+    def _get_configured_https_proxy(cls):
+        """Return (proxy_tuple_or_None, has_pac_bool) from env vars and OS proxy settings."""
+        has_pac = False
+        try:
+            for k in (
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+            ):
+                val = os.environ.get(k)
+                if val:
+                    parsed = cls._parse_proxy_host_port(val)
+                    if parsed:
+                        return parsed, False
+
+            from .suspicious_proxy import SuspiciousProxyAudit
+
+            sys_name = platform.system()
+            proxy_audit = SuspiciousProxyAudit()
+            if sys_name == "Windows":
+                wininet = proxy_audit._collect_wininet()
+                if wininet.get("pac"):
+                    has_pac = True
+                if wininet.get("raw_manual"):
+                    parsed = cls._parse_proxy_host_port(wininet["raw_manual"])
+                    if parsed:
+                        return parsed, has_pac
+                winhttp_res = proxy_audit._collect_winhttp()
+                winhttp_raw = winhttp_res[1] if len(winhttp_res) > 1 else ""
+                winhttp_pac = winhttp_res[2] if len(winhttp_res) > 2 else ""
+                if winhttp_pac:
+                    has_pac = True
+                if winhttp_raw:
+                    parsed = cls._parse_proxy_host_port(winhttp_raw)
+                    if parsed:
+                        return parsed, has_pac
+            elif sys_name == "Darwin":
+                mac_proxy = proxy_audit._collect_macos_system_proxy()
+                if mac_proxy.get("pac"):
+                    has_pac = True
+                if mac_proxy.get("raw_manual"):
+                    parsed = cls._parse_proxy_host_port(mac_proxy["raw_manual"])
+                    if parsed:
+                        return parsed, has_pac
+            elif sys_name == "Linux":
+                lin_proxy = proxy_audit._collect_linux_system_proxy()
+                if lin_proxy.get("pac"):
+                    has_pac = True
+                if lin_proxy.get("raw_manual"):
+                    parsed = cls._parse_proxy_host_port(lin_proxy["raw_manual"])
+                    if parsed:
+                        return parsed, has_pac
+        except Exception:
+            pass
+        return None, has_pac
+
+    def _open_tls_socket(
+        self,
+        host: str,
+        port: int,
+        connect_host: str | None = None,
+        proxy: tuple[str, int] | None = None,
+    ):
+        """Open a direct TCP socket or HTTP CONNECT tunnel through an unauthenticated proxy."""
+        if not proxy:
+            target = connect_host or host
+            sock = socket.create_connection((target, port), timeout=self.timeout)
+            try:
+                peer_ip = sock.getpeername()[0]
+            except OSError:
+                peer_ip = None
+            return sock, peer_ip
+
+        p_host, p_port = proxy
+        sock = socket.create_connection((p_host, p_port), timeout=self.timeout)
+        try:
+            req = (
+                f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            sock.sendall(req.encode("ascii", errors="ignore"))
+            resp = b""
+            while b"\r\n\r\n" not in resp and len(resp) < 8192:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                resp += chunk
+            first_line = resp.split(b"\r\n", 1)[0].decode(
+                "latin-1", errors="replace"
+            )
+            if " 407 " in first_line:
+                sock.close()
+                raise self._ProxyAuthRequiredError(
+                    "HTTPS proxy requires authentication (HTTP 407)"
+                )
+            if " 200 " not in first_line:
+                sock.close()
+                raise OSError(
+                    f"Proxy CONNECT failed: {first_line.strip() or 'no response'}"
+                )
+            return sock, None
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
     def _fetch_peer_cert(
         self,
         host: str,
         port: int,
         context: ssl.SSLContext,
         connect_host: str | None = None,
+        proxy: tuple[str, int] | None = None,
     ):
-        """Connect, perform TLS handshake, and return (DER bytes, TLS version, peer IP)."""
-        target = connect_host or host
-        with socket.create_connection((target, port), timeout=self.timeout) as sock:
-            peer_ip = sock.getpeername()[0]
+        """Connect (directly or via HTTP CONNECT proxy), perform TLS handshake, and return (DER, TLS version, peer IP)."""
+        sock, peer_ip = self._open_tls_socket(
+            host, port, connect_host=connect_host, proxy=proxy
+        )
+        with sock:
             with context.wrap_socket(sock, server_hostname=host) as ssock:
                 return ssock.getpeercert(binary_form=True), ssock.version(), peer_ip
 
@@ -208,10 +359,11 @@ class SSLInterceptionAudit:
         port: int,
         connect_host: str | None = None,
         expected_fingerprint: str | None = None,
+        proxy: tuple[str, int] | None = None,
     ) -> bool | None:
         """Verify certificate chain against public WebPKI roots (certifi).
 
-        Pins Stage 2 to the Stage-1 peer IP and compares the leaf certificate
+        Pins Stage 2 to the Stage-1 peer IP (or proxy) and compares the leaf certificate
         SHA-256 fingerprint to prevent CDN/anycast or race-condition mismatches.
         """
         if certifi is None:
@@ -220,11 +372,15 @@ class SSLInterceptionAudit:
             public_ctx = ssl.create_default_context(cafile=certifi.where())
             public_ctx.check_hostname = True
             public_ctx.verify_mode = ssl.CERT_REQUIRED
-            der, _tls_version, _peer_ip = self._unpack_fetch_result(
-                self._fetch_peer_cert(
+            if proxy is not None:
+                raw_res = self._fetch_peer_cert(
+                    host, port, public_ctx, connect_host=connect_host, proxy=proxy
+                )
+            else:
+                raw_res = self._fetch_peer_cert(
                     host, port, public_ctx, connect_host=connect_host
                 )
-            )
+            der, _tls_version, _peer_ip = self._unpack_fetch_result(raw_res)
             if expected_fingerprint and der:
                 stage2_fp = hashlib.sha256(der).hexdigest()
                 if stage2_fp != expected_fingerprint:
@@ -246,7 +402,7 @@ class SSLInterceptionAudit:
             if not (1 <= target_port <= 65535):
                 raise ValueError("Invalid target port")
 
-            # Stage 1: Verify against the OS certificate trust store.
+            # Stage 1: Verify against the OS certificate trust store (with HTTP CONNECT proxy fallback).
             os_ctx = ssl.create_default_context()
             os_ctx.check_hostname = True
             os_ctx.verify_mode = ssl.CERT_REQUIRED
@@ -254,36 +410,83 @@ class SSLInterceptionAudit:
             os_trusted = True
             verify_error = None
             peer_ip = None
+            active_proxy = None
+
+            def _stage1_fetch(proxy_arg=None):
+                nonlocal os_trusted, verify_error
+                os_trusted = True
+                verify_error = None
+                try:
+                    if proxy_arg is not None:
+                        return self._unpack_fetch_result(
+                            self._fetch_peer_cert(
+                                target_host, target_port, os_ctx, proxy=proxy_arg
+                            )
+                        )
+                    return self._unpack_fetch_result(
+                        self._fetch_peer_cert(target_host, target_port, os_ctx)
+                    )
+                except ssl.SSLCertVerificationError as verify_exc:
+                    os_trusted = False
+                    verify_error = (
+                        getattr(verify_exc, "verify_message", None)
+                        or str(verify_exc)
+                    )
+                    # Fallback unverified fetch only to extract certificate metadata for reporting.
+                    raw_ctx = ssl.create_default_context()
+                    raw_ctx.check_hostname = False
+                    raw_ctx.verify_mode = ssl.CERT_NONE
+                    if proxy_arg is not None:
+                        return self._unpack_fetch_result(
+                            self._fetch_peer_cert(
+                                target_host, target_port, raw_ctx, proxy=proxy_arg
+                            )
+                        )
+                    return self._unpack_fetch_result(
+                        self._fetch_peer_cert(target_host, target_port, raw_ctx)
+                    )
+
             try:
-                der, tls_version, peer_ip = self._unpack_fetch_result(
-                    self._fetch_peer_cert(target_host, target_port, os_ctx)
-                )
-            except ssl.SSLCertVerificationError as verify_exc:
-                os_trusted = False
-                verify_error = (
-                    getattr(verify_exc, "verify_message", None)
-                    or str(verify_exc)
-                )
-                # Fallback unverified fetch only to extract certificate metadata for reporting.
-                raw_ctx = ssl.create_default_context()
-                raw_ctx.check_hostname = False
-                raw_ctx.verify_mode = ssl.CERT_NONE
-                der, tls_version, peer_ip = self._unpack_fetch_result(
-                    self._fetch_peer_cert(target_host, target_port, raw_ctx)
-                )
+                der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+            except (OSError, TimeoutError) as direct_err:
+                configured_proxy, has_pac = self._get_configured_https_proxy()
+                if configured_proxy:
+                    active_proxy = configured_proxy
+                    try:
+                        der, tls_version, peer_ip = _stage1_fetch(
+                            proxy_arg=active_proxy
+                        )
+                    except self._ProxyAuthRequiredError as auth_err:
+                        return {
+                            "host": target_host,
+                            "error": str(auth_err),
+                            "ssl_interception_detected": False,
+                            "interception_legit": False,
+                            "interception_reason": str(auth_err),
+                            "verdict": "Unknown",
+                        }
+                elif has_pac:
+                    return {
+                        "host": target_host,
+                        "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                        "ssl_interception_detected": False,
+                        "interception_legit": False,
+                        "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                        "verdict": "Unknown",
+                    }
+                else:
+                    raise
 
             fingerprint_stage1 = hashlib.sha256(der).hexdigest() if der else None
 
-            # Stage 2: Check whether the same OS-trusted cert also chains to a public WebPKI root.
-            public_trusted = (
-                self._verify_public_chain(
-                    target_host,
-                    target_port,
-                    connect_host=peer_ip,
-                    expected_fingerprint=fingerprint_stage1,
-                )
-                if os_trusted
-                else False
+            # Stage 2: Always check against public WebPKI roots (certifi).
+            # Handles fresh/air-gapped hosts where OS root CTL hasn't cached a public root yet.
+            public_trusted = self._verify_public_chain(
+                target_host,
+                target_port,
+                connect_host=peer_ip,
+                expected_fingerprint=fingerprint_stage1,
+                proxy=active_proxy,
             )
 
             cert = x509.load_der_x509_certificate(der)
@@ -365,14 +568,19 @@ class SSLInterceptionAudit:
             triggers = []
             trust_mismatch = False
             public_check_inconclusive = False
+            os_root_uncached = False
 
             if not os_trusted:
-                trust_mismatch = True
-                triggers.append(
-                    f"Untrusted certificate ({verify_error})"
-                    if verify_error
-                    else "Untrusted certificate"
-                )
+                if public_trusted is True:
+                    # Genuine public WebPKI cert (verified via certifi), but OS root store hasn't cached root yet
+                    os_root_uncached = True
+                else:
+                    trust_mismatch = True
+                    triggers.append(
+                        f"Untrusted certificate ({verify_error})"
+                        if verify_error
+                        else "Untrusted certificate"
+                    )
             elif public_trusted is False:
                 trust_mismatch = True
                 triggers.append("Non-public root CA")
@@ -405,7 +613,7 @@ class SSLInterceptionAudit:
 
             if inspected:
                 if (
-                    not os_trusted
+                    (not os_trusted and not os_root_uncached)
                     or not host_matched
                     or weak_sig
                     or unusual_lifetime
@@ -432,6 +640,11 @@ class SSLInterceptionAudit:
             elif public_check_inconclusive:
                 verdict = "Unknown"
                 reason = "Public CA verification unavailable"
+            elif os_root_uncached:
+                verdict = "Not Detected"
+                reason = (
+                    "Verified via public WebPKI roots (OS root store uncached)"
+                )
             else:
                 verdict = "Not Detected"
 

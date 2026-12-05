@@ -11,7 +11,14 @@ import re
 import shutil
 import tempfile
 
-from ._utils import read_registry_value, run_command, run_powershell
+from ._utils import (
+    ds_get_dc_name,
+    is_domain_controller,
+    is_shadow_admin_profile,
+    read_registry_value,
+    run_command,
+    run_powershell,
+)
 
 __all__ = ["PasswordPolicy", "PasswordPolicyAudit"]
 
@@ -184,26 +191,34 @@ class PasswordPolicyAudit:
             if join_name_buf:
                 NetApiBufferFree(join_name_buf)
 
+        on_dc = is_domain_controller()
         target_server = None
-        dc_buf = ctypes.c_void_p()
         if is_domain_joined:
-            try:
-                if NetGetDCName(None, None, ctypes.byref(dc_buf)) == 0 and dc_buf:
-                    target_server = ctypes.wstring_at(dc_buf.value)
+            if on_dc:
+                # On a Domain Controller, local SAM/AD is the domain policy authority.
+                target_server = None
+                report["scope"] = "domain"
+            else:
+                target_server = ds_get_dc_name(None)
+                if not target_server:
+                    dc_buf = ctypes.c_void_p()
+                    try:
+                        if NetGetDCName(None, None, ctypes.byref(dc_buf)) == 0 and dc_buf:
+                            target_server = ctypes.wstring_at(dc_buf.value)
+                    finally:
+                        if dc_buf:
+                            NetApiBufferFree(dc_buf)
+                if target_server:
                     report["scope"] = "domain"
-            finally:
-                if dc_buf:
-                    NetApiBufferFree(dc_buf)
-
-            if not target_server:
-                report["limitations"].append(
-                    "Domain controller was unreachable; effective domain "
-                    "password policy could not be queried via NetAPI."
-                )
+                else:
+                    report["limitations"].append(
+                        "Domain controller was unreachable; effective domain "
+                        "password policy could not be queried via NetAPI."
+                    )
 
         populated = False
         max_passwd_age = None
-        if not (is_domain_joined and not target_server):
+        if not (is_domain_joined and not on_dc and not target_server):
             modals0_buf = ctypes.c_void_p()
             try:
                 if NetUserModalsGet(
@@ -292,18 +307,24 @@ class PasswordPolicyAudit:
             acct_server = None
             query_allowed = is_local
             if not is_local and is_domain_joined and not is_cloud:
-                acct_dc_buf = ctypes.c_void_p()
-                try:
-                    if NetGetDCName(
-                        None, acct_domain, ctypes.byref(acct_dc_buf)
-                    ) == 0 and acct_dc_buf:
-                        acct_server = ctypes.wstring_at(acct_dc_buf.value)
-                    else:
-                        acct_server = target_server
-                finally:
-                    if acct_dc_buf:
-                        NetApiBufferFree(acct_dc_buf)
-                query_allowed = bool(acct_server)
+                if on_dc:
+                    acct_server = None
+                    query_allowed = True
+                else:
+                    acct_server = ds_get_dc_name(acct_domain)
+                    if not acct_server:
+                        acct_dc_buf = ctypes.c_void_p()
+                        try:
+                            if NetGetDCName(
+                                None, acct_domain, ctypes.byref(acct_dc_buf)
+                            ) == 0 and acct_dc_buf:
+                                acct_server = ctypes.wstring_at(acct_dc_buf.value)
+                            else:
+                                acct_server = target_server
+                        finally:
+                            if acct_dc_buf:
+                                NetApiBufferFree(acct_dc_buf)
+                    query_allowed = bool(acct_server)
 
             if query_allowed and acct_name:
                 user2_buf = ctypes.c_void_p()
@@ -517,6 +538,8 @@ class PasswordPolicyAudit:
 
         if factors:
             return f"Enabled ({', '.join(factors)})"
+        if is_shadow_admin_profile():
+            return "Not Configured (Isolated Admin Profile)"
         return "Not Configured"
 
     def _windows_domain_complexity(self):

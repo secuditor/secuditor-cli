@@ -71,21 +71,45 @@ class SystemSettingsAudit:
         except (TypeError, ValueError):
             return None
 
+        editions = {
+            "Core": "Home",
+            "CoreN": "Home N",
+            "CoreSingleLanguage": "Home Single Language",
+            "Professional": "Pro",
+            "ProfessionalN": "Pro N",
+            "ProfessionalWorkstation": "Pro for Workstations",
+            "ProfessionalWorkstationN": "Pro for Workstations N",
+            "ProfessionalEducation": "Pro Education",
+            "ProfessionalEducationN": "Pro Education N",
+            "Enterprise": "Enterprise",
+            "EnterpriseN": "Enterprise N",
+            "EnterpriseS": "Enterprise LTSC",
+            "EnterpriseSN": "Enterprise N LTSC",
+            "IoTEnterprise": "IoT Enterprise",
+            "IoTEnterpriseS": "IoT Enterprise LTSC",
+            "Education": "Education",
+            "EducationN": "Education N",
+            "ServerStandard": "Standard",
+            "ServerStandardEval": "Standard Evaluation",
+            "ServerStandardCor": "Standard (Server Core)",
+            "ServerStandardACor": "Standard (Server Core)",
+            "ServerDatacenter": "Datacenter",
+            "ServerDatacenterEval": "Datacenter Evaluation",
+            "ServerDatacenterCor": "Datacenter (Server Core)",
+            "ServerDatacenterACor": "Datacenter (Server Core)",
+            "ServerDatacenterNanoServer": "Datacenter Nano",
+            "ServerAzureStackHCICor": "Azure Local",
+            "ServerEssentials": "Essentials",
+            "ServerWeb": "Web",
+            "ServerCloudStorage": "Storage",
+        }
         if "server" in str(product).casefold():
-            base = str(product)
+            ed = editions.get(edition_id, "") if edition_id else ""
+            if ed and ed.casefold() not in str(product).casefold():
+                base = f"{product} ({ed})" if "core" in ed.casefold() else f"{product} {ed}"
+            else:
+                base = str(product)
         elif build >= 22000:
-            editions = {
-                "Core": "Home",
-                "CoreN": "Home N",
-                "CoreSingleLanguage": "Home Single Language",
-                "Professional": "Pro",
-                "ProfessionalN": "Pro N",
-                "ProfessionalWorkstation": "Pro for Workstations",
-                "Enterprise": "Enterprise",
-                "EnterpriseN": "Enterprise N",
-                "Education": "Education",
-                "EducationN": "Education N",
-            }
             ed = editions.get(edition_id, edition_id) if edition_id else ""
             base = f"Windows 11 {ed}".strip()
         else:
@@ -395,7 +419,6 @@ class SystemSettingsAudit:
             "hostname": socket.gethostname(),
             "platform": self.system,
             "OS": os_name or platform.platform(),
-            "OS Release": platform.release(),
             "OS Version": platform.version(),
             "Firmware": self._firmware_type(),
             "Firmware Version": hw_details["firmware_version"],

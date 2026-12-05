@@ -13,10 +13,12 @@ from urllib.parse import urlparse
 import psutil
 
 from ._utils import (
+    _system_exe,
+    is_shadow_admin_profile,
     read_registry_value,
     run_command,
     run_command_result,
-    run_powershell,
+    verify_authenticode_native,
 )
 from .ssl_interception import LEGIT_ISSUERS
 
@@ -171,18 +173,11 @@ class SuspiciousProxyAudit:
             return "Unknown", ""
 
         if self.system == "Windows":
-            data = run_powershell(
-                "$s = Get-AuthenticodeSignature -LiteralPath $env:SECUDITOR_SIG_PATH; "
-                "[PSCustomObject]@{ Status = [string]$s.Status; "
-                "Signer = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' } } "
-                "| ConvertTo-Json -Compress",
-                timeout=min(self.timeout, 5.0),
-                parse_json=True,
-                extra_env={"SECUDITOR_SIG_PATH": path},
+            sig_info = verify_authenticode_native(path)
+            return (
+                sig_info.get("status") or "Unknown",
+                (sig_info.get("signer") or "").strip(),
             )
-            if isinstance(data, dict):
-                return (data.get("Status") or "Unknown"), (data.get("Signer") or "")
-            return "Unknown", ""
 
         if self.system == "Darwin" and shutil.which("codesign"):
             verify_res = run_command_result(
@@ -311,16 +306,91 @@ class SuspiciousProxyAudit:
         }
 
     def _collect_winhttp(self):
+        """Read WinHTTP proxy via locale-independent WinHttpGetDefaultProxyConfiguration (+ advproxy)."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _WINHTTP_PROXY_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("dwAccessType", wintypes.DWORD),
+                    ("lpszProxy", ctypes.c_void_p),
+                    ("lpszProxyBypass", ctypes.c_void_p),
+                ]
+
+            winhttp = ctypes.WinDLL(_system_exe("winhttp.dll"), use_last_error=True)
+            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+            winhttp.WinHttpGetDefaultProxyConfiguration.argtypes = [
+                ctypes.POINTER(_WINHTTP_PROXY_INFO)
+            ]
+            winhttp.WinHttpGetDefaultProxyConfiguration.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalFree.restype = ctypes.c_void_p
+
+            info = _WINHTTP_PROXY_INFO()
+            if winhttp.WinHttpGetDefaultProxyConfiguration(ctypes.byref(info)):
+                proxy_val = ""
+                try:
+                    if info.lpszProxy:
+                        proxy_val = (ctypes.wstring_at(info.lpszProxy) or "").strip()
+                finally:
+                    if info.lpszProxy:
+                        kernel32.GlobalFree(info.lpszProxy)
+                    if info.lpszProxyBypass:
+                        kernel32.GlobalFree(info.lpszProxyBypass)
+
+                # WINHTTP_ACCESS_TYPE_NAMED_PROXY = 3
+                if info.dwAccessType == 3 and proxy_val:
+                    return proxy_val, proxy_val, ""
+
+                # Check Win11 / Server 2025 advanced WinHTTP proxy
+                adv_out = self._run(["netsh.exe", "winhttp", "show", "advproxy"])
+                if adv_out:
+                    adv_proxy_val = ""
+                    adv_pac_val = ""
+                    m_proxy = re.search(
+                        r"^\s*Proxy\s*:\s*(.+)$",
+                        adv_out,
+                        re.IGNORECASE | re.MULTILINE,
+                    )
+                    if m_proxy:
+                        cand = m_proxy.group(1).strip()
+                        if cand and cand.lower() not in ("(none)", "none", "direct", ""):
+                            adv_proxy_val = cand
+                    m_pac = re.search(
+                        r"^\s*AutoConfigUrl\s*:\s*(\S+)",
+                        adv_out,
+                        re.IGNORECASE | re.MULTILINE,
+                    )
+                    if m_pac:
+                        cand_pac = m_pac.group(1).strip()
+                        if cand_pac and cand_pac.lower() not in ("(none)", "none", ""):
+                            adv_pac_val = cand_pac
+                    if adv_proxy_val and adv_pac_val:
+                        return (
+                            f"[AdvProxy] {adv_proxy_val} (PAC: {adv_pac_val})",
+                            adv_proxy_val,
+                            adv_pac_val,
+                        )
+                    if adv_proxy_val:
+                        return f"[AdvProxy] {adv_proxy_val}", adv_proxy_val, ""
+                    if adv_pac_val:
+                        return f"[AdvProxy PAC] {adv_pac_val}", "", adv_pac_val
+
+                return "Direct Access", "", ""
+        except Exception:
+            pass
+
         out = self._run(["netsh.exe", "winhttp", "show", "proxy"])
         if not out:
-            return "Unable to determine", ""
+            return "Unable to determine", "", ""
         if "direct access" in out.lower():
-            return "Direct Access", ""
+            return "Direct Access", "", ""
         m = re.search(r"Proxy Server\(s\)\s*:\s*(.+)", out, re.IGNORECASE)
         if m:
             val = m.group(1).strip()
-            return val, val
-        return "Configured / Unknown", ""
+            return val, val, ""
+        return "Configured / Unknown", "", ""
 
     def _collect_portproxy_rules(self):
         rules = []
@@ -484,9 +554,18 @@ class SuspiciousProxyAudit:
     def check_suspicious_proxy(self):
         """Inspect proxy settings and listeners and return a structured report."""
         try:
+            winhttp_pac = ""
             if self.system == "Windows":
                 sys_proxy = self._collect_wininet()
-                winhttp_display, winhttp_raw = self._collect_winhttp()
+                winhttp_res = self._collect_winhttp()
+                if isinstance(winhttp_res, tuple) and len(winhttp_res) >= 3:
+                    winhttp_display, winhttp_raw, winhttp_pac = (
+                        winhttp_res[0],
+                        winhttp_res[1],
+                        winhttp_res[2],
+                    )
+                else:
+                    winhttp_display, winhttp_raw = winhttp_res
                 portproxy_rules = self._collect_portproxy_rules()
                 suspicious_locs = self._WINDOWS_SUSPICIOUS_LOCATIONS
             elif self.system == "Linux":
@@ -527,6 +606,7 @@ class SuspiciousProxyAudit:
                 sys_proxy["manual"]
                 or sys_proxy["pac"]
                 or winhttp_raw
+                or winhttp_pac
                 or env_proxies
                 or portproxy_rules
             )
@@ -600,29 +680,36 @@ class SuspiciousProxyAudit:
                                 triggers.append(msg)
                                 high_risk_triggers.add(msg)
 
-            # Evaluate PAC URL
+            # Evaluate PAC URL(s) from system proxy and WinHTTP AdvProxy
             pac_url = sys_proxy["pac"]
-            if pac_url:
-                pac_lower = pac_url.lower()
-                if pac_lower.startswith("file:") or pac_url.startswith("\\\\"):
-                    msg = f"Local/UNC PAC script ({pac_url})"
-                    triggers.append(msg)
-                    high_risk_triggers.add(msg)
+            seen_pacs = set()
+            for candidate_pac in (pac_url, winhttp_pac):
+                if not candidate_pac or candidate_pac in seen_pacs:
+                    continue
+                seen_pacs.add(candidate_pac)
+                pac_lower = candidate_pac.lower()
+                if pac_lower.startswith("file:") or candidate_pac.startswith("\\\\"):
+                    msg = f"Local/UNC PAC script ({candidate_pac})"
+                    if msg not in triggers:
+                        triggers.append(msg)
+                        high_risk_triggers.add(msg)
                 else:
-                    parsed_pac = urlparse(pac_url)
+                    parsed_pac = urlparse(candidate_pac)
                     if parsed_pac.scheme.lower() == "http":
                         msg = (
                             f"Unencrypted HTTP PAC URL "
-                            f"({parsed_pac.hostname or pac_url})"
+                            f"({parsed_pac.hostname or candidate_pac})"
                         )
-                        triggers.append(msg)
-                        high_risk_triggers.add(msg)
+                        if msg not in triggers:
+                            triggers.append(msg)
+                            high_risk_triggers.add(msg)
                     if parsed_pac.hostname and self._is_ip_literal(
                         parsed_pac.hostname
                     ):
                         msg = f"IP-literal PAC host ({parsed_pac.hostname})"
-                        triggers.append(msg)
-                        high_risk_triggers.add(msg)
+                        if msg not in triggers:
+                            triggers.append(msg)
+                            high_risk_triggers.add(msg)
 
             # Evaluate Windows netsh portproxy rules
             if portproxy_rules:
@@ -687,7 +774,7 @@ class SuspiciousProxyAudit:
                 configuration["winhttp_proxy"] = winhttp_display
                 configuration["portproxy_rules"] = portproxy_rules
 
-            return {
+            report_payload = {
                 "platform": self.system,
                 "hostname": platform.node(),
                 "analysis": {
@@ -725,6 +812,12 @@ class SuspiciousProxyAudit:
                     ),
                 },
             }
+            if self.system == "Windows" and is_shadow_admin_profile():
+                report_payload["notes"] = [
+                    "Running under an isolated elevated/Administrator Protection profile; "
+                    "HKCU WinINet proxy values reflect the elevated profile rather than the standard desktop user."
+                ]
+            return report_payload
 
         except Exception as exc:
             return {

@@ -7,6 +7,8 @@ import platform
 import socket
 import sys
 
+from ._utils import is_domain_controller
+
 __all__ = ["build_summary_report", "format_summary_report", "MITRE_MAP"]
 
 MITRE_MAP = {
@@ -340,15 +342,19 @@ def build_summary_report(
                     rows.append(_row("Disk Encryption", "Unknown", ref_name, "N/A"))
                 break
 
-    # 10. LAPS Protection (Windows)
+    # 10. LAPS Protection (Windows; N/A on Domain Controllers)
     if dsa and "error" not in dsa and is_win:
         laps = dsa.get("laps") or {}
         laps_vals = laps.get("value") if isinstance(laps, dict) else None
         configured = isinstance(laps_vals, list) and any(
             isinstance(p, dict) and p.get("configured") is True for p in laps_vals
         )
+        role_val = str((dsa.get("domain_role") or {}).get("value") or "").lower()
+        on_dc = ("domain controller" in role_val) or is_domain_controller()
         if configured:
             rows.append(_row("LAPS Protection", "Enforced", "Enterprise Related", "Pass"))
+        elif on_dc:
+            rows.append(_row("LAPS Protection", "N/A", "Domain Controller", "N/A"))
         else:
             rows.append(_row("LAPS Protection", "Inactive", "Enterprise Related", "Fail"))
 
@@ -362,10 +368,10 @@ def build_summary_report(
             aname = str(aff_val.get("name") or "")
             atype_l = atype.lower()
             if "hybrid" in atype_l:
-                aff_label = f"Hybrid ({aname})" if aname else "Hybrid AD"
+                aff_label = f"Hybrid ({aname})" if aname else "Hybrid Entra ID"
                 rows.append(_row("Domain Settings", "Enforced", aff_label, "Pass"))
             elif "entra" in atype_l:
-                aff_label = f"Entra ID ({aname})" if aname else "Entra ID"
+                aff_label = f"Entra ID ({aname})" if aname else "Microsoft Entra ID"
                 rows.append(_row("Domain Settings", "Enforced", aff_label, "Pass"))
             elif any(
                 tok in atype_l
@@ -380,7 +386,9 @@ def build_summary_report(
                     "nis",
                 )
             ):
-                aff_label = f"Domain ({aname})" if aname else (atype or "Domain")
+                aff_label = f"Domain ({aname})" if aname else (
+                    "Active Directory" if "active directory" in atype_l else (atype or "Domain")
+                )
                 rows.append(_row("Domain Settings", "Enforced", aff_label, "Pass"))
             else:
                 aff_label = "Workgroup (Local)" if is_win else "Local (Standalone)"

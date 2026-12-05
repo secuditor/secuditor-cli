@@ -6,13 +6,17 @@ import glob
 import json
 import os
 import platform
+import re
 import shutil
 import time
 
 import psutil
 
 from ._utils import (
+    _system_exe,
     find_powershell,
+    is_server_core,
+    is_windows_server,
     read_registry_value,
     run_command,
     run_command_result,
@@ -56,6 +60,56 @@ class SecuritySettingsAudit:
         "Little Snitch Daemon": "Little Snitch",
     }
 
+    _SERVER_EDR_SERVICES = (
+        ("Microsoft Defender for Endpoint", "Sense"),
+        ("CrowdStrike Falcon", "CSFalconService"),
+        ("SentinelOne", "SentinelAgent"),
+        ("Sophos Endpoint", "Sophos Endpoint Defense Service"),
+        ("Sophos Endpoint", "SAVService"),
+        ("ESET Endpoint Security", "ekrn"),
+        ("Trend Micro", "TMBMServer"),
+        ("Carbon Black", "CbDefense"),
+        ("Palo Alto Cortex XDR", "cyserver"),
+        ("Trellix / McAfee", "mfemms"),
+        ("Symantec Endpoint Protection", "SepMasterService"),
+        ("Bitdefender Endpoint", "EPProtectedService"),
+    )
+
+    @classmethod
+    def _detect_server_edr_services(cls):
+        """Read-only inspection of common enterprise AV/EDR Windows services (for Server SKUs without SecurityCenter2)."""
+        found = {}
+        for display_name, svc_name in cls._SERVER_EDR_SERVICES:
+            try:
+                svc = psutil.win_service_get(svc_name)
+                running = str(svc.status() or "").strip().lower() == "running"
+                if display_name not in found or running:
+                    found[display_name] = running
+            except Exception:
+                continue
+        return list(found.items())
+
+    def _windows_bitlocker_manage_bde(self):
+        """Read-only BitLocker status fallback via manage-bde.exe (works on Windows Server & Server Core)."""
+        bde_exe = _system_exe("manage-bde.exe")
+        if not bde_exe or not os.path.isfile(bde_exe):
+            return None
+        bde_out = self._run([bde_exe, "-status"])
+        if not bde_out:
+            return None
+        saw_off = False
+        for line in bde_out.splitlines():
+            low = line.strip().lower()
+            if "protection status:" in low:
+                val = low.split(":", 1)[1].strip()
+                if re.search(r"\bon\b", val):
+                    return "Enabled"
+                if re.search(r"\boff\b", val):
+                    saw_off = True
+        if saw_off:
+            return "Disabled"
+        return None
+
     def __init__(self, timeout=10.0):
         self.timeout = timeout
         self.system = platform.system()
@@ -71,17 +125,43 @@ class SecuritySettingsAudit:
         if not find_powershell():
             return {}
 
+        on_server = is_windows_server()
+        on_core = is_server_core()
+
+        sc2_block = (
+            "$av = @(); $fw = @(); "
+            if on_server
+            else (
+                "$av = @(Get-CimInstance -Namespace 'root/SecurityCenter2' "
+                "-ClassName AntiVirusProduct -ErrorAction SilentlyContinue "
+                "| Select-Object displayName,productState); "
+                "$fw = @(Get-CimInstance -Namespace 'root/SecurityCenter2' "
+                "-ClassName FirewallProduct -ErrorAction SilentlyContinue "
+                "| Select-Object displayName,productState); "
+            )
+        )
+        shell_bl_block = (
+            ""
+            if on_core
+            else (
+                "if ($null -eq $bl) { "
+                "try { "
+                "$s = New-Object -ComObject Shell.Application; "
+                "$vals = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' "
+                "-ErrorAction SilentlyContinue | ForEach-Object { "
+                "$p = ($_.DeviceID + '\\'); "
+                "$s.NameSpace($p).Self.ExtendedProperty('System.Volume.BitLockerProtection') }); "
+                "$bl = @{ source = 'shell'; values = $vals } "
+                "} catch {} }; "
+            )
+        )
+
         script = (
             "$def = $null; "
             "try { $def = Get-MpComputerStatus -ErrorAction Stop "
             "| Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled } catch {}; "
-            "$av = @(Get-CimInstance -Namespace 'root/SecurityCenter2' "
-            "-ClassName AntiVirusProduct -ErrorAction SilentlyContinue "
-            "| Select-Object displayName,productState); "
-            "$fw = @(Get-CimInstance -Namespace 'root/SecurityCenter2' "
-            "-ClassName FirewallProduct -ErrorAction SilentlyContinue "
-            "| Select-Object displayName,productState); "
-            "$dep = $null; "
+            + sc2_block
+            + "$dep = $null; "
             "try { $dep = (Get-CimInstance Win32_OperatingSystem "
             "-ErrorAction SilentlyContinue).DataExecutionPrevention_SupportPolicy } catch {}; "
             "$dg_run = $null; "
@@ -96,16 +176,8 @@ class SecuritySettingsAudit:
             "| Select-Object -ExpandProperty ProtectionStatus); "
             "if ($bl_vols.Count -gt 0) { $bl = @{ source = 'cmdlet'; values = $bl_vols } } "
             "} catch {}; "
-            "if ($null -eq $bl) { "
-            "try { "
-            "$s = New-Object -ComObject Shell.Application; "
-            "$vals = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' "
-            "-ErrorAction SilentlyContinue | ForEach-Object { "
-            "$p = ($_.DeviceID + '\\'); "
-            "$s.NameSpace($p).Self.ExtendedProperty('System.Volume.BitLockerProtection') }); "
-            "$bl = @{ source = 'shell'; values = $vals } "
-            "} catch {} }; "
-            "$sb_wmi = $null; "
+            + shell_bl_block
+            + "$sb_wmi = $null; "
             "try { $sb_wmi = (Get-CimInstance -Namespace 'root\\Microsoft\\Windows\\HardwareManagement' "
             "-ClassName MS_SecureBoot -ErrorAction SilentlyContinue).SecureBootEnabled } catch {}; "
             "[PSCustomObject]@{ "
@@ -679,23 +751,31 @@ class SecuritySettingsAudit:
             else:
                 result["Windows Defender"].append("Windows Defender (Unknown)")
 
-        # 2. Third-party Endpoint Protection (SecurityCenter2)
-        for name, active in self._parse_sc2_products(ps_data.get("av")):
-            if name.lower() == "windows defender":
-                continue
-            if active is None:
-                result["Endpoint Protection"].append(f"{name} (Unknown)")
-            else:
+        # 2. Third-party Endpoint Protection (SecurityCenter2 on client; native EDR services on Server)
+        on_server = is_windows_server()
+        if on_server:
+            for edr_name, edr_active in self._detect_server_edr_services():
                 result["Endpoint Protection"].append(
-                    f"{name} ({'Active' if active else 'Inactive'})"
+                    f"{edr_name} ({'Active' if edr_active else 'Inactive'})"
                 )
+        else:
+            for name, active in self._parse_sc2_products(ps_data.get("av")):
+                if name.lower() == "windows defender":
+                    continue
+                if active is None:
+                    result["Endpoint Protection"].append(f"{name} (Unknown)")
+                else:
+                    result["Endpoint Protection"].append(
+                        f"{name} ({'Active' if active else 'Inactive'})"
+                    )
 
-        # 3. Host-based Firewall (SecurityCenter2 3rd-party aware + Windows Firewall fallback)
+        # 3. Host-based Firewall (SecurityCenter2 3rd-party aware on client + Windows Firewall fallback)
         active_3p_fw = None
-        for fw_name, fw_active in self._parse_sc2_products(ps_data.get("fw")):
-            if fw_active is True and fw_name.lower() != "windows firewall":
-                active_3p_fw = fw_name
-                break
+        if not on_server:
+            for fw_name, fw_active in self._parse_sc2_products(ps_data.get("fw")):
+                if fw_active is True and fw_name.lower() != "windows firewall":
+                    active_3p_fw = fw_name
+                    break
 
         if active_3p_fw:
             result["Host-based Firewall"] = f"{active_3p_fw} (On)"
@@ -813,6 +893,10 @@ class SecuritySettingsAudit:
                     result["BitLocker Drive Encryption"] = "Enabled"
                 elif int_vals:
                     result["BitLocker Drive Encryption"] = "Disabled"
+        if result["BitLocker Drive Encryption"] == "Unknown":
+            bde_state = self._windows_bitlocker_manage_bde()
+            if bde_state:
+                result["BitLocker Drive Encryption"] = bde_state
 
         # 14. UEFI Secure Boot
         sb_reg = read_registry_value(
