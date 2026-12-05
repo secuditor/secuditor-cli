@@ -1,3 +1,13 @@
+<a name="top"></a>
+
+<div align="center" style="line-height: 0;">
+  <a href="https://github.com/secuditor/secuditor-cli">
+    <img src="img/Secuditor-logo-transparent2.png" alt="Secuditor Diagnostic Security Tool logo" width="200" height="200">
+  </a>
+</div>
+
+<br>
+
 # Secuditor CLI
 
 An open-source, cross-platform Python library and CLI for security diagnostics, configuration auditing, and system inventory across Windows, Linux, and macOS, inspired by Secuditor Lite.
@@ -88,6 +98,45 @@ full_report = FullAudit().audit()
 print(list(full_report.keys()))
 ```
 
+## 📁 Project Structure
+
+```text
+secuditor-cli/                        # Main repository root
+│
+├── img/                              # Documentation screenshots & logo
+│
+├── src/
+│   └── secuditor/                    # Cross-platform Python library & CLI package
+│       ├── __init__.py               # Public lazy-loaded exports & package version
+│       ├── _utils.py                 # Safe subprocess, registry & native Win32 helpers
+│       ├── cli.py                    # CLI argument parser, FullAudit & output formatting
+│       ├── summary_report.py         # Executive Summary Report builder & table formatter
+│       ├── system_settings.py        # System specifications, firmware, memory & hardware
+│       ├── endpoint_security.py      # AV/EDR, firewall, encryption, UAC, MAC & Secure Boot
+│       ├── remote_access.py          # RDP, SSH, SMB, WinRM, DCOM, PKU2U & Bluetooth
+│       ├── shared_folders.py         # SMB/Samba/NFS shares & access permissions
+│       ├── sensitive_paths.py        # Sensitive files, ACL/POSIX exposure & SYSVOL scan
+│       ├── suspicious_processes.py   # Behavioral process anomaly & LOLBin scanner
+│       ├── network_settings.py       # Adapters, IPs, gateways, DNS, DHCP & Wi-Fi
+│       ├── gateway_discovery.py      # Default gateway, management ports, NAT & VPN
+│       ├── installed_apps.py         # Installed applications inventory
+│       ├── domain_settings.py        # Domain/workgroup affiliation, users, LAPS & NTLM
+│       ├── password_policy.py        # Password policy, lockout & PIN/biometrics
+│       ├── suspicious_proxy.py       # System/WinHTTP/env proxies, PAC & local listeners
+│       └── ssl_interception.py       # Two-stage TLS certificate & interception inspection
+│
+├── tests/                            # Offline mocked unit test suite
+│   ├── test_audits.py                # Cross-platform audit & summary report tests
+│   ├── test_cli.py                   # CLI flags, output & JSON/text formatting tests
+│   └── test_imports.py               # Public API & version consistency tests
+│
+├── CONTRIBUTING.md                   # Contribution guidelines
+├── LICENSE                           # MIT License
+├── pyproject.toml                    # Package metadata, dependencies & build config
+├── README.md                         # Project overview & usage guide
+└── SECURITY.md                       # Security policy & vulnerability reporting
+```
+
 ## Notes
 
 - All checks are strictly read-only and do not modify system, registry, or policy configuration.
@@ -101,3 +150,11 @@ MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/ma
 ## Info
 
 Website: [secuditor.com](https://secuditor.com/)
+
+---
+
+<br>
+<p align="center">
+© 2026 Menahem Levinski. All rights reserved.
+<a href="#top">🔝</a>
+</p>
