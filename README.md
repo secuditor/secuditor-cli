@@ -69,6 +69,52 @@ secuditor --version
 secuditor --help
 ```
 
+## Standalone Tools
+
+The following independent modules are included in `secuditor` for focused diagnostics and live monitoring. They are **not** executed during `secuditor -all` and have their own dedicated sub-flags (`secuditor -wif -h` / `secuditor -trf -h`). All support `--json` and `-o <PATH>`.
+
+### Wi-Fi Security Analyzer (`-wif` / `--wifi`)
+
+Read-only wireless security inspection across Windows (`wlanapi.dll`), Linux (`nmcli`/`iw`), and macOS (`system_profiler`) — parses WPA2/WPA3/OWE/PMF/TKIP/WEP encryption, detects Evil-Twin / downgrade anomalies, and never reads saved Wi-Fi passwords.
+
+| Sub-Flag | Long&nbsp;Flag&nbsp;Alias | Description |
+| --- | --- | --- |
+| `-all` | `--all` | Full Wi-Fi audit: adapters, active connection, warnings, and nearby AP table *(default)* |
+| `-sid` | `--ssid` | Show only detected Wi-Fi SSIDs (active and nearby) |
+| `-cur` | `--current` | Show only the currently connected Wi-Fi link |
+| `-sec` | `--security` | Show only security warnings, Evil-Twin alerts, and weak/insecure networks |
+| `-ap` | `--nearby` | Show only the nearby Access Points table |
+| `-scan` | `--rescan` | Modifier: trigger an active radio rescan before reading (combinable with any view) |
+
+```bash
+secuditor -wif -all -o report.txt
+secuditor -wif -sid
+secuditor -wif -sec --json -o wifi_risks.json
+secuditor -wif -all -scan
+```
+
+### Traffic Flow Monitor (`-trf` / `--traffic`)
+
+Read-only network flow monitor capturing connection metadata only (PID, process, protocol, IPs, ports, direction — never packet payloads). Uses real-time Windows Kernel ETW (`Microsoft-Windows-Kernel-Network`) when elevated and falls back automatically to cross-platform `psutil` polling.
+
+| Sub-Flag | Long&nbsp;Flag&nbsp;Alias | Description |
+| --- | --- | --- |
+| `-all` | `--all` | Monitor all non-noise ports *(default, 10s capture window)* |
+| `-80`, `-443`, `-80,443` | `-p`, `--ports` | Filter to specific port(s) (`1–65535`) using shorthand or `-p` |
+| `-in` / `-out` / `-lan` | `--inbound` / `--outbound` / `--lan` | Filter by traffic direction |
+| `-tcp` / `-udp` | `--tcp` / `--udp` | Filter by transport protocol |
+| `-proc NAME` | `--process NAME` | Filter flows by process name substring (e.g. `chrome`, `python`) |
+| `-t SEC` | `--time SEC` | Capture duration in seconds *(default: `10`; `0` = continuous until Ctrl+C)* |
+| `-live` | `--live` | Stream live `[FLOW]` lines until Ctrl+C (shorthand for `-t 0`) |
+
+```bash
+secuditor -trf -all -o report.txt
+secuditor -trf -80
+secuditor -trf -443 -out -t 15
+secuditor -trf -all -live
+secuditor -trf -proc python --json -o py_traffic.json
+```
+
 ## Python Library Usage
 
 Audit classes are lazily loaded from `secuditor` and expose an `.audit()` method returning a structured dictionary:
@@ -89,6 +135,8 @@ from secuditor import (
     SuspiciousProxy,
     SSLInterception,
     FullAudit,
+    WifiSecurity,
+    TrafficFlow,
 )
 
 report = DomainAudit().audit()
@@ -96,6 +144,9 @@ print(report["affiliation"])
 
 full_report = FullAudit().audit()
 print(list(full_report.keys()))
+
+wifi_ssids = WifiSecurity().audit(view="ssid")
+flows = TrafficFlow().audit(ports=[80, 443], duration=5)
 ```
 
 ## 📁 Project Structure
@@ -123,7 +174,9 @@ secuditor-cli/                        # Main repository root
 │       ├── domain_settings.py        # Domain/workgroup affiliation, users, LAPS & NTLM
 │       ├── password_policy.py        # Password policy, lockout & PIN/biometrics
 │       ├── suspicious_proxy.py       # System/WinHTTP/env proxies, PAC & local listeners
-│       └── ssl_interception.py       # Two-stage TLS certificate & interception inspection
+│       ├── ssl_interception.py       # Two-stage TLS certificate & interception inspection
+│       ├── wifi_security.py          # Standalone Wi-Fi Security Analyzer (-wif)
+│       └── traffic_flow.py           # Standalone hybrid ETW/psutil Traffic Flow monitor (-trf)
 │
 ├── tests/                            # Offline mocked unit test suite
 │   ├── test_audits.py                # Cross-platform audit & summary report tests

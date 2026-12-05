@@ -154,6 +154,8 @@ class TestCLI(unittest.TestCase):
             [m.lstrip(".") for m in expected_modules],
         )
         self.assertNotIn("summary_report", payload)
+        self.assertNotIn("wifi_security", payload)
+        self.assertNotIn("traffic_flow", payload)
 
     def test_main_all_plain_text_prints_summary_report_at_end(self):
         def fake_import(module_name, package=None):
@@ -288,6 +290,148 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(exit_code, 1)
             self.assertIn("Output path is a directory", stderr.getvalue())
             mock_import.assert_not_called()
+
+    def test_wifi_standalone_flags_dispatch_and_output(self):
+        calls = []
+
+        class FakeWifi:
+            def audit(self, view="all", active_rescan=False):
+                calls.append((view, active_rescan))
+                return {
+                    "platform": "Linux",
+                    "hostname": "TESTHOST",
+                    "status": "ok",
+                    "view": view,
+                    "active_ssids": ["CorpWiFi"],
+                    "nearby_ssids": ["CorpWiFi", "Guest"],
+                }
+
+            @classmethod
+            def format_report(cls, report):
+                return f"WIFI VIEW={report['view']}"
+
+        for argv, expected_call in (
+            (["-wif", "-sid", "--json"], ("ssid", False)),
+            (["-wif", "-cur"], ("current", False)),
+            (["-wif", "-sec"], ("security", False)),
+            (["-wif", "-ap"], ("nearby", False)),
+            (["-wif", "-all", "-scan"], ("all", True)),
+            (["--wifi"], ("all", False)),
+        ):
+            with self.subTest(argv=argv):
+                calls.clear()
+                stdout = io.StringIO()
+                with patch("secuditor.cli.import_module") as mock_import:
+                    mock_import.return_value.WifiSecurity = FakeWifi
+                    with contextlib.redirect_stdout(stdout):
+                        exit_code = main(argv)
+                self.assertEqual(exit_code, 0)
+                self.assertEqual(calls, [expected_call])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "wifi.json")
+            stdout = io.StringIO()
+            with patch("secuditor.cli.import_module") as mock_import:
+                mock_import.return_value.WifiSecurity = FakeWifi
+                with contextlib.redirect_stdout(stdout):
+                    exit_code = main(["-wif", "-sid", "--json", "-o", out_path])
+            self.assertEqual(exit_code, 0)
+            with open(out_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["view"], "ssid")
+            self.assertEqual(saved["active_ssids"], ["CorpWiFi"])
+
+    def test_traffic_standalone_port_shorthand_filters_and_validation(self):
+        captured_kwargs = []
+
+        class FakeTraffic:
+            def audit(self, **kwargs):
+                captured_kwargs.append(kwargs)
+                return {
+                    "platform": "Windows",
+                    "hostname": "TESTHOST",
+                    "mode": "User-mode polling",
+                    "interface": "Ethernet",
+                    "local_ip": "192.168.1.10",
+                    "subnet": "192.168.1.0/24",
+                    "duration_seconds": kwargs.get("duration", 10.0),
+                    "elapsed_seconds": 0.1,
+                    "filters": {"ports": kwargs.get("ports") or "all"},
+                    "flow_count": 0,
+                    "flows": [],
+                    "limitations": [],
+                }
+
+            @staticmethod
+            def format_flow_line(flow, arrow="->"):
+                return f"[FLOW] {flow}"
+
+            @classmethod
+            def format_report(cls, report):
+                return "TRAFFIC REPORT"
+
+        stdout = io.StringIO()
+        with patch("secuditor.cli.import_module") as mock_import:
+            mock_import.return_value.TrafficFlow = FakeTraffic
+            with contextlib.redirect_stdout(stdout):
+                rc1 = main(["-trf", "-80", "--json"])
+                rc2 = main(["-trf", "-80,443", "-out", "-tcp", "-proc", "chrome", "-t", "5", "--json"])
+                rc3 = main(["-trf", "-all", "-live", "--json"])
+
+        self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+        self.assertEqual(captured_kwargs[0]["ports"], [80])
+        self.assertEqual(captured_kwargs[0]["duration"], 10.0)
+        self.assertEqual(captured_kwargs[1]["ports"], [80, 443])
+        self.assertEqual(captured_kwargs[1]["directions"], ["OUT"])
+        self.assertEqual(captured_kwargs[1]["protocols"], ["TCP"])
+        self.assertEqual(captured_kwargs[1]["process"], "chrome")
+        self.assertEqual(captured_kwargs[1]["duration"], 5.0)
+        self.assertIsNone(captured_kwargs[2]["ports"])
+        self.assertEqual(captured_kwargs[2]["duration"], 0.0)
+
+        # Invalid port > 65535 returns error code 1
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_bad = main(["-trf", "-70000"])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("Port must be between 1 and 65535", stderr.getvalue())
+
+        # Combining -all with a port shorthand fails argument parsing
+        stderr2 = io.StringIO()
+        with contextlib.redirect_stderr(stderr2):
+            with self.assertRaises(SystemExit):
+                main(["-trf", "-all", "-80"])
+
+    def test_enter_to_stop_triggers_stop_event_on_enter(self):
+        import sys
+        import threading
+        from secuditor.cli import _enter_to_stop
+
+        class FakeTTY:
+            def isatty(self):
+                return True
+
+            def readline(self):
+                return "\n"
+
+        stop_event = threading.Event()
+        if sys.platform == "win32":
+            with (
+                patch("sys.stdin", FakeTTY()),
+                patch("msvcrt.kbhit", side_effect=[True]),
+                patch("msvcrt.getwch", return_value="\r"),
+            ):
+                with _enter_to_stop(stop_event):
+                    stop_event.wait(1.0)
+        else:
+            fake_tty = FakeTTY()
+            with (
+                patch("sys.stdin", fake_tty),
+                patch("select.select", return_value=([fake_tty], [], [])),
+            ):
+                with _enter_to_stop(stop_event):
+                    stop_event.wait(1.0)
+        self.assertTrue(stop_event.is_set())
 
 
 if __name__ == "__main__":

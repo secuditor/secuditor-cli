@@ -18,6 +18,8 @@ from secuditor import (
     SuspiciousProcesses,
     SuspiciousProxy,
     SystemSettings,
+    TrafficFlow,
+    WifiSecurity,
     __version__,
 )
 
@@ -49,6 +51,8 @@ class TestPackageImports(unittest.TestCase):
             SuspiciousProxy,
             SystemSettings,
             FullAudit,
+            WifiSecurity,
+            TrafficFlow,
         ]
         self.assertTrue(all(isinstance(cls, type) for cls in classes))
         for cls in classes:

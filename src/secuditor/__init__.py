@@ -4,7 +4,7 @@
 
 from importlib import import_module
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 __author__ = "Menahem Levinski"
 __license__ = "MIT"
 
@@ -26,6 +26,8 @@ __all__ = [
     "SSLInterception",
     "SystemSettings",
     "FullAudit",
+    "WifiSecurity",
+    "TrafficFlow",
 ]
 
 _MODULES = {
@@ -60,6 +62,11 @@ _MODULES = {
     "SystemSettings": ".system_settings",
     "SystemSettingsAudit": ".system_settings",
     "FullAudit": ".cli",
+    "WifiSecurity": ".wifi_security",
+    "WifiSecurityAudit": ".wifi_security",
+    "WifiAuditor": ".wifi_security",
+    "TrafficFlow": ".traffic_flow",
+    "TrafficFlowAudit": ".traffic_flow",
 }
 
 

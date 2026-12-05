@@ -9,7 +9,9 @@ from importlib import import_module
 import io
 import json
 import os
+import re
 import sys
+import threading
 
 from . import __version__
 from .summary_report import build_summary_report, format_summary_report
@@ -188,10 +190,268 @@ def build_parser() -> argparse.ArgumentParser:
         dest="audit",
         action="store_const",
         const="all",
-        help="Run all audits in sequence",
+        help="Run all 13 security audits in sequence",
+    )
+    group.add_argument(
+        "-wif",
+        "--wifi",
+        dest="audit",
+        action="store_const",
+        const="wif",
+        help="Run standalone Wi-Fi Security Analyzer (use '-wif -h' for options; excluded from -all)",
+    )
+    group.add_argument(
+        "-trf",
+        "--traffic",
+        dest="audit",
+        action="store_const",
+        const="trf",
+        help="Run standalone Traffic Flow monitor (use '-trf -h' for options; excluded from -all)",
     )
 
     return parser
+
+
+def build_wifi_parser() -> argparse.ArgumentParser:
+    """Build the dedicated argument parser for standalone `secuditor -wif`."""
+    parser = argparse.ArgumentParser(
+        prog="secuditor -wif",
+        description="Standalone read-only Wi-Fi Security Analyzer (excluded from -all).",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output results as JSON",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="Write output to a UTF-8 file instead of stdout",
+    )
+    parser.add_argument(
+        "-scan",
+        "--rescan",
+        action="store_true",
+        help="Trigger an active wireless radio rescan before reading networks",
+    )
+
+    view_group = parser.add_mutually_exclusive_group()
+    view_group.add_argument(
+        "-all",
+        "--all",
+        dest="view",
+        action="store_const",
+        const="all",
+        help="Show full Wi-Fi security report (default)",
+    )
+    view_group.add_argument(
+        "-sid",
+        "--ssid",
+        dest="view",
+        action="store_const",
+        const="ssid",
+        help="Show only detected Wi-Fi SSIDs",
+    )
+    view_group.add_argument(
+        "-cur",
+        "--current",
+        dest="view",
+        action="store_const",
+        const="current",
+        help="Show only the active Wi-Fi connection",
+    )
+    view_group.add_argument(
+        "-sec",
+        "--security",
+        dest="view",
+        action="store_const",
+        const="security",
+        help="Show only security findings, warnings, and weak/insecure networks",
+    )
+    view_group.add_argument(
+        "-ap",
+        "--nearby",
+        dest="view",
+        action="store_const",
+        const="nearby",
+        help="Show only the nearby Access Points table",
+    )
+    parser.set_defaults(view="all")
+    return parser
+
+
+def build_traffic_parser() -> argparse.ArgumentParser:
+    """Build the dedicated argument parser for standalone `secuditor -trf`."""
+    parser = argparse.ArgumentParser(
+        prog="secuditor -trf",
+        description=(
+            "Standalone hybrid network Traffic Flow monitor (excluded from -all). "
+            "Supports port shorthands like '-80', '-443', or '-80,443'."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output captured flows as JSON",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="Write output to a UTF-8 file instead of stdout",
+    )
+    parser.add_argument(
+        "-all",
+        "--all",
+        dest="all_ports",
+        action="store_true",
+        help="Monitor all non-noise ports (default)",
+    )
+    parser.add_argument(
+        "-p",
+        "--ports",
+        action="append",
+        metavar="PORTS",
+        help="Filter to comma-separated port(s) 1-65535 (or use shorthand like -80, -443, -80,443)",
+    )
+    parser.add_argument(
+        "-in",
+        "--inbound",
+        dest="directions",
+        action="append_const",
+        const="IN",
+        help="Filter inbound traffic only",
+    )
+    parser.add_argument(
+        "-out",
+        "--outbound",
+        dest="directions",
+        action="append_const",
+        const="OUT",
+        help="Filter outbound Internet traffic only",
+    )
+    parser.add_argument(
+        "-lan",
+        "--lan",
+        dest="directions",
+        action="append_const",
+        const="LAN",
+        help="Filter local LAN traffic only",
+    )
+    parser.add_argument(
+        "-tcp",
+        "--tcp",
+        dest="protocols",
+        action="append_const",
+        const="TCP",
+        help="Filter TCP traffic only",
+    )
+    parser.add_argument(
+        "-udp",
+        "--udp",
+        dest="protocols",
+        action="append_const",
+        const="UDP",
+        help="Filter UDP traffic only",
+    )
+    parser.add_argument(
+        "-proc",
+        "--process",
+        metavar="NAME",
+        help="Filter flows by process name substring (e.g. chrome, powershell)",
+    )
+    parser.add_argument(
+        "-t",
+        "--time",
+        dest="duration",
+        type=float,
+        default=10.0,
+        metavar="SEC",
+        help="Capture duration in seconds (default: 10; 0 = continuous until Enter or Ctrl+C)",
+    )
+    parser.add_argument(
+        "-live",
+        "--live",
+        action="store_true",
+        help="Stream live [FLOW] lines until Enter or Ctrl+C (shorthand for -t 0)",
+    )
+    return parser
+
+
+_PORT_SHORTHAND_RE = re.compile(r"^-(\d+(?:,\d+)*)$")
+
+
+def _normalize_traffic_args(args: Sequence[str]) -> list[str]:
+    """Convert numeric port shorthands like `-80` or `-80,443` into `--ports` arguments."""
+    normalized: list[str] = []
+    skip_next = False
+    value_flags = {"-o", "--output", "-p", "--ports", "-proc", "--process", "-t", "--time"}
+    for tok in args:
+        if skip_next:
+            normalized.append(tok)
+            skip_next = False
+            continue
+        if tok in value_flags:
+            normalized.append(tok)
+            skip_next = True
+            continue
+        m = _PORT_SHORTHAND_RE.match(tok)
+        if m:
+            normalized.extend(["--ports", m.group(1)])
+        else:
+            normalized.append(tok)
+    return normalized
+
+
+def _parse_ports_list(raw_port_args: Sequence[str] | None) -> list[int] | None:
+    if not raw_port_args:
+        return None
+    ports: set[int] = set()
+    for chunk in raw_port_args:
+        for item in str(chunk).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if not item.isdigit():
+                raise ValueError(f"Invalid port value: {item}")
+            port = int(item)
+            if not (1 <= port <= 65535):
+                raise ValueError(f"Port must be between 1 and 65535: {port}")
+            ports.add(port)
+    return sorted(ports) if ports else None
+
+
+def _detect_standalone_tool(argv_list: list[str]) -> tuple[str | None, list[str]]:
+    """Detect `-wif`/`--wifi` or `-trf`/`--traffic` and return (tool_key, remaining_args)."""
+    tool_map = {
+        "-wif": "wif",
+        "--wifi": "wif",
+        "-trf": "trf",
+        "--traffic": "trf",
+    }
+    skip_next = False
+    found_idx = None
+    found_tool = None
+    for idx, tok in enumerate(argv_list):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-o", "--output"):
+            skip_next = True
+            continue
+        if tok in tool_map:
+            if found_tool is not None and found_tool != tool_map[tok]:
+                return None, argv_list
+            found_tool = tool_map[tok]
+            found_idx = idx
+            break
+    if found_tool is None or found_idx is None:
+        return None, argv_list
+    remaining = argv_list[:found_idx] + argv_list[found_idx + 1 :]
+    return found_tool, remaining
 
 
 _SECTION_DIVIDER_KEYS = {
@@ -484,12 +744,214 @@ def _run_audit(args: argparse.Namespace) -> None:
     print_results(title, results, args.json, formatter=formatter)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the selected audit command."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _run_wifi_tool(remaining_args: list[str]) -> int:
+    """Parse and run standalone `secuditor -wif`."""
+    parser = build_wifi_parser()
+    args = parser.parse_args(remaining_args)
+
+    def _exec() -> None:
+        module = import_module(".wifi_security", package=__package__)
+        audit_class = getattr(module, "WifiSecurity")
+        results = audit_class().audit(view=args.view, active_rescan=args.rescan)
+        print_results(
+            "Wi-Fi Security Analyzer",
+            results,
+            as_json=args.json,
+            formatter=audit_class.format_report,
+        )
+
+    if args.output is not None:
+        output_path = _prepare_output_path(args.output)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            _exec()
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(buffer.getvalue())
+        print(f"Report saved to: {output_path}")
+    else:
+        _exec()
+    return 0
+
+
+@contextlib.contextmanager
+def _enter_to_stop(stop_event: threading.Event):
+    """Set `stop_event` when the user presses Enter in an interactive terminal."""
+    done_event = threading.Event()
+    stdin = sys.stdin
+    is_tty = False
+    try:
+        is_tty = bool(stdin is not None and stdin.isatty())
+    except Exception:
+        is_tty = False
+
+    thread = None
+    if is_tty:
+        def _watcher() -> None:
+            if sys.platform == "win32":
+                try:
+                    import msvcrt
+                except ImportError:
+                    return
+                while not done_event.is_set() and not stop_event.is_set():
+                    try:
+                        if msvcrt.kbhit():
+                            ch = msvcrt.getwch()
+                            if ch in ("\r", "\n", "\x03"):
+                                stop_event.set()
+                                return
+                    except Exception:
+                        return
+                    done_event.wait(0.05)
+            else:
+                import select
+
+                while not done_event.is_set() and not stop_event.is_set():
+                    try:
+                        ready, _, _ = select.select([stdin], [], [], 0.1)
+                        if ready:
+                            stdin.readline()
+                            stop_event.set()
+                            return
+                    except Exception:
+                        return
+
+        thread = threading.Thread(
+            target=_watcher, daemon=True, name="SecuditorCLI-EnterWatcher"
+        )
+        thread.start()
 
     try:
+        yield
+    finally:
+        done_event.set()
+        if thread is not None:
+            thread.join(timeout=0.3)
+
+
+def _run_traffic_tool(remaining_args: list[str]) -> int:
+    """Parse and run standalone `secuditor -trf`."""
+    parser = build_traffic_parser()
+    normalized = _normalize_traffic_args(remaining_args)
+    args = parser.parse_args(normalized)
+
+    if args.all_ports and args.ports:
+        parser.error("cannot combine -all/--all with specific port filters")
+
+    ports = _parse_ports_list(args.ports)
+    duration = 0.0 if args.live else args.duration
+    if duration < 0:
+        raise ValueError("Duration must be >= 0 seconds.")
+
+    module = import_module(".traffic_flow", package=__package__)
+    audit_class = getattr(module, "TrafficFlow")
+    runner = audit_class()
+    stop_event = threading.Event()
+
+    def _stream_live() -> None:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        try:
+            "–→".encode(encoding)
+            dash, arrow = "–", "→"
+        except (UnicodeEncodeError, LookupError):
+            dash, arrow = "-", "->"
+
+        ports_disp = ", ".join(str(p) for p in ports) if ports else "All"
+        dirs_disp = ", ".join(sorted(set(args.directions))) if args.directions else "All"
+        protos_disp = ", ".join(sorted(set(args.protocols))) if args.protocols else "All"
+        proc_disp = args.process or "All"
+        dur_disp = (
+            "live (Enter or Ctrl+C to stop)"
+            if duration == 0
+            else f"{duration:g}s (Enter or Ctrl+C to stop)"
+        )
+
+        print("\nSecuditor Traffic Flow Monitor")
+        print("=" * 50)
+        print(
+            f"Filters: Ports={ports_disp} | Direction={dirs_disp} | "
+            f"Protocol={protos_disp} | Process={proc_disp} | Window={dur_disp}"
+        )
+        print(dash * 60, flush=True)
+
+        def _on_flow(flow: dict) -> None:
+            print(audit_class.format_flow_line(flow, arrow=arrow), flush=True)
+
+        try:
+            with _enter_to_stop(stop_event):
+                report = runner.audit(
+                    ports=ports,
+                    directions=args.directions,
+                    protocols=args.protocols,
+                    process=args.process,
+                    duration=duration,
+                    stop_event=stop_event,
+                    on_flow=_on_flow,
+                )
+        except KeyboardInterrupt:
+            stop_event.set()
+            print("\nTraffic flow stopped.")
+            return
+
+        print(dash * 60)
+        print(
+            f"Mode: {report.get('mode')} | Captured {report.get('flow_count', 0)} "
+            f"flow(s) in {report.get('elapsed_seconds', 0)}s"
+        )
+        for lim in report.get("limitations") or []:
+            print(f"Note: {lim}")
+
+    if args.output is not None:
+        output_path = _prepare_output_path(args.output)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            with _enter_to_stop(stop_event):
+                results = runner.audit(
+                    ports=ports,
+                    directions=args.directions,
+                    protocols=args.protocols,
+                    process=args.process,
+                    duration=duration,
+                    stop_event=stop_event,
+                )
+            print_results(
+                "Traffic Flow Monitor",
+                results,
+                as_json=args.json,
+                formatter=audit_class.format_report,
+            )
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(buffer.getvalue())
+        print(f"Report saved to: {output_path}")
+    elif args.json:
+        with _enter_to_stop(stop_event):
+            results = runner.audit(
+                ports=ports,
+                directions=args.directions,
+                protocols=args.protocols,
+                process=args.process,
+                duration=duration,
+                stop_event=stop_event,
+            )
+        print_results("Traffic Flow Monitor", results, as_json=True)
+    else:
+        _stream_live()
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the selected audit or standalone tool command."""
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+
+    try:
+        tool_key, remaining = _detect_standalone_tool(argv_list)
+        if tool_key == "wif":
+            return _run_wifi_tool(remaining)
+        if tool_key == "trf":
+            return _run_traffic_tool(remaining)
+
+        parser = build_parser()
+        args = parser.parse_args(argv_list)
+
         if args.output is not None:
             output_path = _prepare_output_path(args.output)
             buffer = io.StringIO()

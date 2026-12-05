@@ -44,6 +44,7 @@ _WINDOWS_BUILTIN_COMMANDS = {
     "w32tm.exe",
     "winhttp.dll",
     "wintrust.dll",
+    "wlanapi.dll",
     "wtsapi32.dll",
 }
 

@@ -1813,5 +1813,160 @@ class TestSummaryReport(unittest.TestCase):
         self.assertEqual(dc_by_elem["Remote Desktop"]["result"], "Pass")
 
 
+class TestWifiSecurityAudit(unittest.TestCase):
+    def test_ie_parsing_sanitization_and_evil_twin_detection(self):
+        from secuditor import WifiSecurity
+
+        # BiDi & control chars stripped
+        self.assertEqual(WifiSecurity._sanitize_ssid(b"Cafe\x00\xe2\x80\xaeWiFi"), "CafeWiFi")
+        self.assertEqual(WifiSecurity._sanitize_ssid(b""), "<Hidden SSID>")
+
+        # RSN IE 48: version=1, group=00:0F:AC:04, 1 pairwise AES-CCMP, 1 AKM SAE (WPA3), RSN caps MFPR=1
+        rsn_body = (
+            b"\x01\x00"
+            + b"\x00\x0f\xac\x04"
+            + b"\x01\x00\x00\x0f\xac\x04"
+            + b"\x01\x00\x00\x0f\xac\x08"
+            + b"\x40\x00"
+        )
+        ie_bytes = bytes([48, len(rsn_body)]) + rsn_body
+        auth, cipher, pmf = WifiSecurity._parse_bss_security_from_ies(ie_bytes, 0x0011)
+        self.assertEqual(auth, "WPA3-Personal (SAE)")
+        self.assertEqual(cipher, "AES-CCMP")
+        self.assertEqual(pmf, "PMF Required")
+
+        # Privacy bit without RSN/WPA -> WEP
+        self.assertEqual(WifiSecurity._parse_bss_security_from_ies(b"", 0x0010), ("WEP", "WEP", ""))
+        self.assertEqual(WifiSecurity._parse_bss_security_from_ies(b"", 0x0000), ("Open", "None", ""))
+
+        # Evil-Twin detection on same SSID (WPA2 + Open)
+        warnings = WifiSecurity._analyze_anomalies(
+            [{"ssid": "CorpNet", "auth": "WPA2-Personal", "cipher": "AES-CCMP"}],
+            [
+                {"ssid": "CorpNet", "bssid": "00:09:0F:11:22:33", "auth": "WPA2-Personal", "risk": "Good", "vendor": "Fortinet"},
+                {"ssid": "CorpNet", "bssid": "AA:BB:CC:11:22:33", "auth": "Open", "risk": "High", "vendor": "Randomized MAC"},
+            ],
+        )
+        self.assertTrue(any("Evil Twin" in w["title"] for w in warnings))
+
+    def test_linux_nmcli_parsing_and_view_projections(self):
+        from secuditor import WifiSecurity
+
+        audit = WifiSecurity()
+        audit.system = "Linux"
+
+        def fake_run(cmd):
+            if cmd[:4] == ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE"]:
+                return "wlan0:wifi:connected\n"
+            if "wifi" in cmd and "list" in cmd:
+                return (
+                    r"*:OfficeNet:00\:09\:0F\:AA\:BB\:CC:WPA2:36:5180 MHz:82:wlan0" + "\n"
+                    r" :FreeCafe:02\:11\:22\:33\:44\:55:--:6:2437 MHz:55:wlan0" + "\n"
+                )
+            return None
+
+        with (
+            patch("shutil.which", side_effect=lambda c: "/usr/bin/nmcli" if c == "nmcli" else None),
+            patch.object(audit, "_run", side_effect=fake_run),
+        ):
+            full = audit.audit(view="all")
+            ssid_only = audit.audit(view="ssid")
+            sec_only = audit.audit(view="security")
+
+        self.assertEqual(full["status"], "ok")
+        self.assertEqual(len(full["current_connections"]), 1)
+        self.assertEqual(full["current_connections"][0]["ssid"], "OfficeNet")
+        self.assertEqual(full["current_connections"][0]["vendor"], "Fortinet")
+        self.assertEqual(ssid_only["active_ssids"], ["OfficeNet"])
+        self.assertEqual(ssid_only["nearby_ssids"], ["OfficeNet", "FreeCafe"])
+        self.assertEqual(len(sec_only["insecure_networks"]), 1)
+        self.assertEqual(sec_only["insecure_networks"][0]["ssid"], "FreeCafe")
+        self.assertIn("OfficeNet", WifiSecurity.format_report(ssid_only))
+        self.assertIn("FreeCafe", WifiSecurity.format_report(sec_only))
+
+
+class TestTrafficFlowAudit(unittest.TestCase):
+    def test_etw_payload_parsing_ipv4_and_ipv6(self):
+        import struct
+        from secuditor.traffic_flow import _EtwNetworkCapture
+
+        # Event 10: IPv4 TCP SEND OUT
+        raw_v4 = struct.pack(
+            "<II4s4s",
+            1234,
+            512,
+            socket.inet_aton("93.184.216.34"),
+            socket.inet_aton("192.168.1.20"),
+        ) + struct.pack(">HH", 443, 55123)
+        evt4 = _EtwNetworkCapture.parse_user_data(10, raw_v4)
+        self.assertEqual(evt4["pid"], 1234)
+        self.assertEqual(evt4["proto"], "TCP")
+        self.assertEqual(evt4["direction"], "OUT")
+        self.assertEqual(evt4["r_ip"], "93.184.216.34")
+        self.assertEqual(evt4["r_port"], 443)
+        self.assertEqual(evt4["l_port"], 55123)
+
+        # Event 59: IPv6 UDP RECV IN
+        raw_v6 = struct.pack(
+            "<II16s16s",
+            999,
+            128,
+            socket.inet_pton(socket.AF_INET6, "2001:db8::2"),
+            socket.inet_pton(socket.AF_INET6, "2001:db8::1"),
+        ) + struct.pack(">HH", 53, 40000)
+        evt6 = _EtwNetworkCapture.parse_user_data(59, raw_v6)
+        self.assertEqual(evt6["proto"], "UDP")
+        self.assertEqual(evt6["direction"], "IN")
+        self.assertEqual(evt6["r_ip"], "2001:db8::2")
+        self.assertEqual(evt6["r_port"], 53)
+
+    def test_polling_capture_filters_ports_direction_protocol_and_process(self):
+        from secuditor import TrafficFlow
+
+        audit = TrafficFlow(interval=0.01)
+        audit.system = "Linux"
+
+        def _mk_conn(sock_type, lip, lport, rip, rport, status, pid):
+            return types.SimpleNamespace(
+                type=sock_type,
+                laddr=types.SimpleNamespace(ip=lip, port=lport),
+                raddr=types.SimpleNamespace(ip=rip, port=rport) if rip else None,
+                status=status,
+                pid=pid,
+            )
+
+        fake_conns = [
+            _mk_conn(socket.SOCK_STREAM, "192.168.1.20", 51000, "93.184.216.34", 80, "ESTABLISHED", 101),
+            _mk_conn(socket.SOCK_STREAM, "192.168.1.20", 51001, "93.184.216.34", 443, "ESTABLISHED", 102),
+            _mk_conn(socket.SOCK_DGRAM, "192.168.1.20", 5353, "224.0.0.251", 5353, "NONE", 103),  # noise port
+            _mk_conn(socket.SOCK_STREAM, "192.168.1.20", 51002, "192.168.1.1", 80, "ESTABLISHED", 101),  # LAN
+        ]
+        names = {101: "curl", 102: "chrome", 103: "avahi"}
+        streamed = []
+
+        with (
+            patch.object(audit, "_get_default_interface_and_ip", return_value=("eth0", "192.168.1.20")),
+            patch("psutil.net_connections", return_value=fake_conns),
+            patch.object(audit, "_get_process_name", side_effect=lambda pid: names.get(pid, "N/A")),
+        ):
+            report = audit.audit(
+                ports=[80],
+                directions=["OUT"],
+                protocols=["TCP"],
+                process="curl",
+                duration=0.02,
+                on_flow=streamed.append,
+            )
+
+        self.assertEqual(report["mode"], "User-mode polling")
+        self.assertEqual(report["flow_count"], 1)
+        self.assertEqual(len(streamed), 1)
+        self.assertEqual(report["flows"][0]["process"], "curl")
+        self.assertEqual(report["flows"][0]["direction"], "OUT")
+        self.assertEqual(report["flows"][0]["destination"], "93.184.216.34:80")
+        rendered = TrafficFlow.format_report(report)
+        self.assertIn("[FLOW] TCP OUT curl", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
