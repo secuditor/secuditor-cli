@@ -433,6 +433,62 @@ class TestCLI(unittest.TestCase):
                     stop_event.wait(1.0)
         self.assertTrue(stop_event.is_set())
 
+    def test_cli_divider_fallback_conflict_detection_and_traffic_interrupt(self):
+        from secuditor.cli import _detect_standalone_tool, _parse_ports_list, _print_value
+
+        # 1. Non-UTF-8 stdout falls back to ASCII '-' instead of raising UnicodeEncodeError
+        class AsciiBuffer(io.StringIO):
+            encoding = "ascii"
+
+            def write(self, s):
+                s.encode("ascii")
+                return super().write(s)
+
+        ascii_out = AsciiBuffer()
+        with contextlib.redirect_stdout(ascii_out):
+            _print_value({"Resources": {"CPU": "Test"}})
+        self.assertIn("-" * 50, ascii_out.getvalue())
+
+        # 2. Conflicting standalone tools are rejected (returns None)
+        tool, rem = _detect_standalone_tool(["-wif", "-trf"])
+        self.assertIsNone(tool)
+        self.assertEqual(rem, ["-wif", "-trf"])
+
+        # 3. Empty port list and NaN duration fail validation
+        with self.assertRaises(ValueError):
+            _parse_ports_list([""])
+        with self.assertRaises(ValueError):
+            _parse_ports_list([","])
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_nan = main(["-trf", "-t", "nan"])
+        self.assertEqual(rc_nan, 1)
+
+        # 4. Ctrl+C in -trf --json still emits flows collected via on_flow
+        class InterruptingTraffic:
+            system = "Linux"
+
+            def audit(self, **kwargs):
+                cb = kwargs.get("on_flow")
+                if cb:
+                    cb({"protocol": "TCP", "direction": "OUT", "pid": 1, "process": "curl", "source": "10.0.0.2:50000", "destination": "1.1.1.1:443", "detail": "ESTABLISHED"})
+                raise KeyboardInterrupt()
+
+            @classmethod
+            def format_report(cls, report):
+                return f"flows={report['flow_count']}"
+
+        json_out = io.StringIO()
+        with patch("secuditor.cli.import_module") as mock_import:
+            mock_import.return_value.TrafficFlow = InterruptingTraffic
+            with contextlib.redirect_stdout(json_out):
+                rc_int = main(["-trf", "-live", "--json"])
+        self.assertEqual(rc_int, 0)
+        parsed = json.loads(json_out.getvalue())
+        self.assertEqual(parsed["flow_count"], 1)
+        self.assertEqual(parsed["flows"][0]["process"], "curl")
+
 
 if __name__ == "__main__":
     unittest.main()

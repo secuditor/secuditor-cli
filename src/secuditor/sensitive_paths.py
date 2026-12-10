@@ -4,7 +4,6 @@
 
 import fnmatch
 import glob
-import json
 import os
 import platform
 import re
@@ -60,7 +59,6 @@ class SensitivePathsAudit:
     _TEMP_NOISY_EXTS = {".db", ".sqlite", ".sqlite3", ".bak", ".bkp", ".bkf", ".dmp"}
     _MAX_LOW_DB_PER_DIR = 5
     _PUBLIC_CERT_BUNDLE_NAMES = frozenset({
-        "cacert.pem",
         "ca-bundle.pem",
         "cert.pem",
         "roots.pem",
@@ -613,6 +611,8 @@ class SensitivePathsAudit:
                     ).contents.value
 
                     if ace_type in object_types:
+                        if header.AceSize < 12:
+                            continue
                         obj_flags = ctypes.cast(
                             ctypes.c_void_p(ace_ptr.value + 8),
                             ctypes.POINTER(wintypes.DWORD),
@@ -695,6 +695,8 @@ class SensitivePathsAudit:
         base_l = os.path.basename(path).lower()
         if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
             return True
+        if cls._is_cloud_placeholder(path):
+            return False
         try:
             file_size = os.path.getsize(path)
             with open(path, "rb") as fp:
@@ -877,6 +879,8 @@ class SensitivePathsAudit:
 
     def _scan_target_directory(self, root_dir, max_depth=3, max_files=500):
         """Bounded, cycle-safe scan for configured directory targets (e.g., SYSVOL, inetpub\\wwwroot)."""
+        if self._is_symlink_or_junction(root_dir):
+            return []
         findings = []
         visited_real = set()
         scanned_files = [0]
@@ -978,6 +982,7 @@ class SensitivePathsAudit:
             if self.system == "Windows"
             else ""
         )
+        public_prefix_sep = (public_prefix + os.sep) if public_prefix else ""
 
         base_patterns = self._SENSITIVE_PATTERNS
         webroot_patterns = self._WEBROOT_SENSITIVE_PATTERNS
@@ -1033,11 +1038,13 @@ class SensitivePathsAudit:
                             return
                         try:
                             path = entry.path
+                            norm_path = os.path.normcase(path)
                             if (
                                 skip_user_profiles
                                 and users_prefix
-                                and os.path.normcase(path).startswith(users_prefix)
-                                and not os.path.normcase(path).startswith(public_prefix)
+                                and norm_path.startswith(users_prefix)
+                                and norm_path != public_prefix
+                                and not norm_path.startswith(public_prefix_sep)
                             ):
                                 continue
 
@@ -1078,19 +1085,21 @@ class SensitivePathsAudit:
 
         expanded_dirs = []
         seen_dirs = set()
-        fixed_drives = self._get_fixed_drives() if self.system == "Windows" else [sys_drive]
+        fixed_drives = (
+            (self._get_fixed_drives() or [sys_drive])
+            if self.system == "Windows"
+            else [sys_drive]
+        )
         for raw_base in search_dirs:
             if not raw_base:
                 continue
             if "{drive}" in raw_base:
                 formatted_bases = [
-                    raw_base.format(sysdrive=sys_drive, drive=drv)
+                    raw_base.replace("{sysdrive}", sys_drive).replace("{drive}", drv)
                     for drv in fixed_drives
                 ]
-            elif "{" in raw_base:
-                formatted_bases = [
-                    raw_base.format(sysdrive=sys_drive, drive=sys_drive)
-                ]
+            elif "{sysdrive}" in raw_base:
+                formatted_bases = [raw_base.replace("{sysdrive}", sys_drive)]
             else:
                 formatted_bases = [raw_base]
             for base in formatted_bases:
@@ -1196,6 +1205,8 @@ class SensitivePathsAudit:
 SensitivePaths = SensitivePathsAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         SensitivePathsAudit().audit(),
         indent=2,

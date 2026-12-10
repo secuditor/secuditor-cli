@@ -465,6 +465,7 @@ class SecuritySettingsAudit:
             )
             rules = {}
             found_key = False
+            access_denied = False
             access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
 
             for path in asr_paths:
@@ -489,8 +490,13 @@ class SecuritySettingsAudit:
                                 continue
                 except FileNotFoundError:
                     continue
+                except PermissionError:
+                    access_denied = True
+                    continue
 
-            if not found_key or not rules:
+            if not found_key:
+                return "Unknown" if access_denied else "Not Configured"
+            if not rules:
                 return "Not Configured"
 
             enabled = sum(1 for v in rules.values() if v == 1)
@@ -1034,12 +1040,12 @@ class SecuritySettingsAudit:
                     result["Host-based Firewall"] = "firewalld (On)"
                 elif "not running" in combined:
                     result["Host-based Firewall"] = "firewalld (Off)"
+        installed_inactive = None
+        systemd_reachable = False
         if (
             result["Host-based Firewall"] == "Unknown"
             and shutil.which("systemctl")
         ):
-            installed_inactive = None
-            systemd_reachable = False
             for svc, label in (
                 ("ufw", "UFW"),
                 ("firewalld", "firewalld"),
@@ -1080,34 +1086,34 @@ class SecuritySettingsAudit:
                         result["Host-based Firewall"] = f"{label} (On)"
                         break
 
+        if result["Host-based Firewall"] == "Unknown":
+            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            if is_root and shutil.which("nft"):
+                nft_out = self._run(["nft", "list", "ruleset"])
+                if nft_out and "chain " in nft_out:
+                    result["Host-based Firewall"] = "nftables (On)"
+            if (
+                result["Host-based Firewall"] == "Unknown"
+                and is_root
+                and shutil.which("iptables")
+            ):
+                ipt_out = self._run(["iptables", "-S"])
+                if ipt_out:
+                    has_rules = any(
+                        ln.strip().startswith(
+                            ("-A ", "-P INPUT DROP", "-P INPUT REJECT")
+                        )
+                        for ln in ipt_out.splitlines()
+                    )
+                    if has_rules:
+                        result["Host-based Firewall"] = "iptables (On)"
             if result["Host-based Firewall"] == "Unknown":
-                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-                if is_root and shutil.which("nft"):
-                    nft_out = self._run(["nft", "list", "ruleset"])
-                    if nft_out and "chain " in nft_out:
-                        result["Host-based Firewall"] = "nftables (On)"
-                if (
-                    result["Host-based Firewall"] == "Unknown"
-                    and is_root
-                    and shutil.which("iptables")
-                ):
-                    ipt_out = self._run(["iptables", "-S"])
-                    if ipt_out:
-                        has_rules = any(
-                            ln.strip().startswith(
-                                ("-A ", "-P INPUT DROP", "-P INPUT REJECT")
-                            )
-                            for ln in ipt_out.splitlines()
-                        )
-                        if has_rules:
-                            result["Host-based Firewall"] = "iptables (On)"
-                if result["Host-based Firewall"] == "Unknown":
-                    if installed_inactive:
-                        result["Host-based Firewall"] = (
-                            f"{installed_inactive} (Off)"
-                        )
-                    elif systemd_reachable or is_root:
-                        result["Host-based Firewall"] = "Not Detected (Off)"
+                if installed_inactive:
+                    result["Host-based Firewall"] = (
+                        f"{installed_inactive} (Off)"
+                    )
+                elif systemd_reachable or is_root:
+                    result["Host-based Firewall"] = "Not Detected (Off)"
 
         # 4. Auto Screen Lock
         if shutil.which("gsettings"):
@@ -1197,9 +1203,20 @@ class SecuritySettingsAudit:
         for conf in glob.glob("/etc/modprobe.d/*.conf"):
             try:
                 with open(conf, encoding="utf-8", errors="replace") as f:
-                    content = f.read().lower()
-                if "blacklist usb-storage" in content or "install usb-storage /bin/false" in content:
-                    usb_disabled = True
+                    for raw_line in f:
+                        line = " ".join(raw_line.split("#", 1)[0].strip().lower().split())
+                        if not line:
+                            continue
+                        if (
+                            line in ("blacklist usb-storage", "blacklist usb_storage")
+                            or re.match(
+                                r"^install\s+usb[-_]storage\s+(/bin/false|/bin/true|/sbin/nologin)\b",
+                                line,
+                            )
+                        ):
+                            usb_disabled = True
+                            break
+                if usb_disabled:
                     break
             except OSError:
                 continue
@@ -1226,13 +1243,13 @@ class SecuritySettingsAudit:
             "Time Machine Backups": "Unknown",
         }
 
-        # 1. Gatekeeper
-        out = self._run(["spctl", "--status"])
-        if out:
-            lower = out.lower()
+        # 1. Gatekeeper (spctl exits non-zero when assessments are disabled)
+        gk_res = run_command_result(["spctl", "--status"], timeout=self.timeout)
+        if gk_res is not None:
+            lower = f"{gk_res[1]}\n{gk_res[2]}".lower()
             if "assessments enabled" in lower:
                 result["Gatekeeper"] = "Enabled"
-            elif "disabled" in lower:
+            elif "assessments disabled" in lower or "disabled" in lower:
                 result["Gatekeeper"] = "Disabled"
 
         # 2. System Integrity Protection (SIP)
@@ -1293,12 +1310,14 @@ class SecuritySettingsAudit:
             elif "filevault is off" in lower:
                 result["FileVault Disk Encryption"] = "Disabled"
 
-        # 7. Time Machine Backups
-        out = self._run(["tmutil", "destinationinfo"])
-        if out:
-            if "no destinations configured" in out.lower():
+        # 7. Time Machine Backups (tmutil exits non-zero when unconfigured)
+        tm_res = run_command_result(["tmutil", "destinationinfo"], timeout=self.timeout)
+        if tm_res is not None:
+            tm_rc, tm_out, tm_err = tm_res
+            tm_combined = f"{tm_out}\n{tm_err}".strip().lower()
+            if "no destinations configured" in tm_combined:
                 result["Time Machine Backups"] = "Disabled"
-            else:
+            elif tm_rc == 0 and tm_out.strip():
                 result["Time Machine Backups"] = "Configured"
 
         return result

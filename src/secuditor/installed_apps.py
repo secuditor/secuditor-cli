@@ -6,6 +6,7 @@ import os
 import platform
 import plistlib
 import shutil
+import xml.parsers.expat as expat
 
 from ._utils import run_command
 
@@ -126,7 +127,7 @@ class InstalledAppsAudit:
                 "publisher": None,
             })
 
-        # Primary distro package managers.
+        # Primary distro package managers (fall through if a secondary tool yields no packages).
         if shutil.which("dpkg-query"):
             output = self._run([
                 "dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n"
@@ -135,7 +136,7 @@ class InstalledAppsAudit:
                 for line in output.splitlines():
                     parts = line.split("\t", 1)
                     _add(parts[0], parts[1] if len(parts) > 1 else None)
-        elif shutil.which("rpm"):
+        if not apps and shutil.which("rpm"):
             output = self._run([
                 "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"
             ])
@@ -143,14 +144,14 @@ class InstalledAppsAudit:
                 for line in output.splitlines():
                     parts = line.split("\t", 1)
                     _add(parts[0], parts[1] if len(parts) > 1 else None)
-        elif shutil.which("pacman"):
+        if not apps and shutil.which("pacman"):
             output = self._run(["pacman", "-Q"])
             if output is not None:
                 for line in output.splitlines():
                     parts = line.split(None, 1)
                     if parts:
                         _add(parts[0], parts[1] if len(parts) > 1 else None)
-        elif shutil.which("apk"):
+        if not apps and shutil.which("apk"):
             output = self._run(["apk", "info", "-v"])
             if output is not None:
                 for line in output.splitlines():
@@ -244,18 +245,24 @@ class InstalledAppsAudit:
                             with open(info_path, "rb") as file:
                                 info = plistlib.load(file)
 
-                            name = (
-                                info.get("CFBundleDisplayName")
-                                or info.get("CFBundleName")
-                                or name
-                            )
-                            version = (
-                                info.get("CFBundleShortVersionString")
-                                or info.get("CFBundleVersion")
-                            )
-                            publisher = info.get("NSHumanReadableCopyright")
+                            if isinstance(info, dict):
+                                name = (
+                                    info.get("CFBundleDisplayName")
+                                    or info.get("CFBundleName")
+                                    or name
+                                )
+                                version = (
+                                    info.get("CFBundleShortVersionString")
+                                    or info.get("CFBundleVersion")
+                                )
+                                publisher = info.get("NSHumanReadableCopyright")
 
-                        except (OSError, plistlib.InvalidFileException, ValueError):
+                        except (
+                            OSError,
+                            plistlib.InvalidFileException,
+                            ValueError,
+                            expat.ExpatError,
+                        ):
                             pass
 
                         apps.append({

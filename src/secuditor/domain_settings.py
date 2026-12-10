@@ -2,7 +2,6 @@
 
 """Cross-platform domain affiliation and identity configuration discovery."""
 
-import json
 import os
 import platform
 import re
@@ -307,8 +306,16 @@ class DomainSettingsAudit:
                 )
                 if active_match:
                     enabled = active_match.group(1).strip().lower() == "yes"
-                groups = re.findall(r"Local Group Memberships\s+(.*)", detail)
-                if groups and "Administrators" in groups[0]:
+                grp_match = re.search(
+                    r"Local Group Memberships\s+(.*?)(?:\r?\n\S|\Z)",
+                    detail,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                if grp_match and re.search(
+                    r"(?:^|\s)\*Administrators(?=\s|$)",
+                    grp_match.group(1),
+                    re.IGNORECASE,
+                ):
                     is_admin = True
 
             item = {
@@ -536,8 +543,9 @@ class DomainSettingsAudit:
                             continue
                         sid_str = _sid_to_str(entry.usri23_user_sid)
                         is_admin = (
-                            (sid_str is not None and sid_str in admin_sids)
-                            or uname.casefold() in admin_names
+                            (sid_str in admin_sids)
+                            if sid_str is not None
+                            else (uname.casefold() in admin_names)
                         )
                         users.append({
                             "name": uname,
@@ -830,8 +838,6 @@ class DomainSettingsAudit:
                     state += " (Domain NTP Server)"
             elif "STOPPED" in upper_out:
                 state = "Stopped"
-            elif "DISABLED" in upper_out:
-                state = "Disabled"
             else:
                 state = "Unknown"
 
@@ -1184,6 +1190,8 @@ class DomainSettingsAudit:
 DomainAudit = DomainSettingsAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         DomainSettingsAudit().audit(),
         indent=2,

@@ -3,7 +3,6 @@
 """Cross-platform proxy configuration and suspicious local proxy audit."""
 
 import ipaddress
-import json
 import os
 import platform
 import re
@@ -169,6 +168,9 @@ class SuspiciousProxyAudit:
 
     def _get_binary_signature(self, path: str) -> tuple[str, str]:
         """Return (status, signer) for a listener binary where supported."""
+        if self.system not in ("Windows", "Darwin"):
+            return "Not Applicable", ""
+
         if not path:
             return "Unknown", ""
 
@@ -221,11 +223,18 @@ class SuspiciousProxyAudit:
             ):
                 continue
             lip = (conn.laddr.ip or "").lower()
-            if target_clean in ("127.0.0.1", "localhost"):
-                if lip not in ("127.0.0.1", "0.0.0.0", "::", "::1"):
+            if lip.startswith("::ffff:"):
+                lip_norm = lip[7:]
+            else:
+                lip_norm = lip
+            if target_clean == "localhost":
+                if lip_norm not in ("127.0.0.1", "0.0.0.0", "::", "::1"):
                     continue
             elif target_clean == "::1":
-                if lip not in ("::1", "::", "0.0.0.0"):
+                if lip not in ("::1", "::"):
+                    continue
+            elif target_clean and self._is_loopback_host(target_clean):
+                if lip_norm not in (target_clean, "0.0.0.0", "::"):
                     continue
 
             pid = conn.pid
@@ -438,12 +447,13 @@ class SuspiciousProxyAudit:
                         or ""
                     ).strip()
                     if host:
+                        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
                         port_part = (
                             f":{port_raw}"
                             if port_raw.isdigit() and int(port_raw) > 0
                             else ""
                         )
-                        manual_parts.append(f"{scheme}={host}{port_part}")
+                        manual_parts.append(f"{scheme}={host_fmt}{port_part}")
             elif mode == "auto":
                 pac_raw = (
                     self._run([
@@ -489,11 +499,12 @@ class SuspiciousProxyAudit:
             ):
                 if kv.get(f"{prefix}Enable") == "1" and kv.get(f"{prefix}Proxy"):
                     host = kv[f"{prefix}Proxy"]
+                    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
                     port = kv.get(f"{prefix}Port")
                     port_part = (
                         f":{port}" if port and port.isdigit() and int(port) > 0 else ""
                     )
-                    manual_parts.append(f"{scheme}={host}{port_part}")
+                    manual_parts.append(f"{scheme}={host_fmt}{port_part}")
 
             if kv.get("ProxyAutoConfigEnable") == "1":
                 pac = kv.get("ProxyAutoConfigURLString") or None
@@ -844,6 +855,8 @@ SuspiciousProxy = SuspiciousProxyAudit
 ProxyAudit = SuspiciousProxyAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         SuspiciousProxyAudit().audit(),
         indent=2,

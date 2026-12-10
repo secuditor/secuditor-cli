@@ -3,10 +3,10 @@
 """Cross-platform shared folder and network export exposure audit."""
 
 import configparser
-import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -432,12 +432,22 @@ class SharedFoldersAudit:
                 "path": path or None,
                 "protocol": "SMB",
                 "description": desc or "None",
-                "admin_share": name.endswith("$"),
+                "admin_share": self._is_builtin_admin_share(name),
                 "everyone_accessible": everyone_flag,
                 "permissions": permissions,
             })
 
         return shares
+
+    @staticmethod
+    def _is_builtin_admin_share(name: str | None) -> bool:
+        """Return True only for built-in Windows administrative shares (e.g. C$, ADMIN$, IPC$)."""
+        if not name:
+            return False
+        up = name.strip().upper()
+        if up in ("ADMIN$", "IPC$", "PRINT$", "FAX$"):
+            return True
+        return bool(re.fullmatch(r"[A-Z]\$", up))
 
     # --- POSIX filesystem permission helper ---
 
@@ -532,7 +542,7 @@ class SharedFoldersAudit:
                         "path": path or None,
                         "protocol": "SMB",
                         "description": comment or "None",
-                        "admin_share": section.strip().endswith("$"),
+                        "admin_share": False,
                         "everyone_accessible": guest_ok or world_writable,
                         "permissions": perms,
                     })
@@ -544,15 +554,18 @@ class SharedFoldersAudit:
                     line = raw_line.split("#", 1)[0].strip()
                     if not line:
                         continue
-                    parts = line.split()
+                    try:
+                        parts = shlex.split(line)
+                    except ValueError:
+                        parts = line.split()
                     if not parts:
                         continue
-                    export_path = parts[0].strip('"')
+                    export_path = parts[0]
                     clients = parts[1:]
                     exposed = any(
                         c.startswith("*")
+                        or c.startswith("(")
                         or "no_root_squash" in c.lower()
-                        or "(rw" in c.lower() and c.startswith("*")
                         for c in clients
                     )
                     fs_perms, world_writable = self._posix_path_permissions(
@@ -583,26 +596,71 @@ class SharedFoldersAudit:
         if not output:
             return shares
 
+        def _is_truthy(val: str) -> bool:
+            return str(val or "").strip().lower() in ("1", "yes", "true")
+
         blocks = re.split(r"\n\s*\n", output.strip())
         for block in blocks:
-            kv = {}
-            for line in block.splitlines():
-                if ":" not in line:
-                    continue
-                k, v = line.split(":", 1)
-                kv[k.strip().lower()] = v.strip()
+            top_kv: dict[str, str] = {}
+            sub_kv: dict[str, dict[str, str]] = {}
+            current_sub: str | None = None
 
-            name = kv.get("name") or kv.get("smb name")
-            path = kv.get("path")
+            for raw_line in block.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if stripped == "}":
+                    current_sub = None
+                    continue
+                if stripped.endswith("{") and ":" in stripped:
+                    sub_name = stripped.split(":", 1)[0].strip().lower()
+                    current_sub = sub_name
+                    sub_kv.setdefault(sub_name, {})
+                    continue
+                if ":" not in stripped:
+                    continue
+                k, v = stripped.split(":", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if current_sub is not None:
+                    sub_kv[current_sub][k] = v
+                else:
+                    top_kv[k] = v
+
+            smb_sec = sub_kv.get("smb", {})
+            afp_sec = sub_kv.get("afp", {})
+
+            name = top_kv.get("name") or smb_sec.get("name") or top_kv.get("smb name")
+            path = top_kv.get("path")
             if not name and not path:
                 continue
 
-            smb_shared = kv.get("smb shared", "").lower() in ("1", "yes", "true")
-            guest_access = kv.get("smb guest access", "").lower() in (
-                "1",
-                "yes",
-                "true",
-            ) or kv.get("guest access", "").lower() in ("1", "yes", "true")
+            smb_shared_raw = smb_sec.get("shared") if "shared" in smb_sec else top_kv.get("smb shared")
+            afp_shared_raw = afp_sec.get("shared") if "shared" in afp_sec else top_kv.get("afp shared")
+            smb_shared = _is_truthy(smb_shared_raw)
+            afp_shared = _is_truthy(afp_shared_raw)
+
+            # Skip share points explicitly marked as disabled across all protocols.
+            if (smb_shared_raw is not None or afp_shared_raw is not None) and not (
+                smb_shared or afp_shared
+            ):
+                continue
+
+            guest_access = (
+                (smb_shared and _is_truthy(smb_sec.get("guest access")))
+                or (afp_shared and _is_truthy(afp_sec.get("guest access")))
+                or _is_truthy(top_kv.get("smb guest access"))
+                or _is_truthy(top_kv.get("guest access"))
+            )
+
+            if smb_shared and afp_shared:
+                protocol = "SMB/AFP"
+            elif smb_shared:
+                protocol = "SMB"
+            elif afp_shared:
+                protocol = "AFP"
+            else:
+                protocol = "Share"
 
             fs_perms, world_writable = self._posix_path_permissions(path)
             perms = list(fs_perms)
@@ -612,9 +670,9 @@ class SharedFoldersAudit:
             shares.append({
                 "name": name or path,
                 "path": path or None,
-                "protocol": "SMB" if smb_shared else "Share",
+                "protocol": protocol,
                 "description": "macOS File Share",
-                "admin_share": bool(name and name.endswith("$")),
+                "admin_share": False,
                 "everyone_accessible": guest_access or world_writable,
                 "permissions": perms,
             })
@@ -658,6 +716,8 @@ class SharedFoldersAudit:
 SharedFolders = SharedFoldersAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         SharedFoldersAudit().audit(),
         indent=2,

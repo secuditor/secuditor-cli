@@ -8,10 +8,12 @@ import contextlib
 from importlib import import_module
 import io
 import json
+import math
 import os
 import re
 import sys
 import threading
+import time
 
 from . import __version__
 from .summary_report import build_summary_report, format_summary_report
@@ -421,7 +423,9 @@ def _parse_ports_list(raw_port_args: Sequence[str] | None) -> list[int] | None:
             if not (1 <= port <= 65535):
                 raise ValueError(f"Port must be between 1 and 65535: {port}")
             ports.add(port)
-    return sorted(ports) if ports else None
+    if not ports:
+        raise ValueError("Port list cannot be empty.")
+    return sorted(ports)
 
 
 def _detect_standalone_tool(argv_list: list[str]) -> tuple[str | None, list[str]]:
@@ -443,11 +447,12 @@ def _detect_standalone_tool(argv_list: list[str]) -> tuple[str | None, list[str]
             skip_next = True
             continue
         if tok in tool_map:
-            if found_tool is not None and found_tool != tool_map[tok]:
-                return None, argv_list
+            if found_tool is not None:
+                if found_tool != tool_map[tok]:
+                    return None, argv_list
+                continue
             found_tool = tool_map[tok]
             found_idx = idx
-            break
     if found_tool is None or found_idx is None:
         return None, argv_list
     remaining = argv_list[:found_idx] + argv_list[found_idx + 1 :]
@@ -624,6 +629,16 @@ def _print_entry(
         print(f"{prefix}{label}: {item}")
 
 
+def _divider_char() -> str:
+    """Return an en-dash if stdout supports it, otherwise ASCII hyphen."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "–".encode(encoding)
+        return "–"
+    except (UnicodeEncodeError, LookupError):
+        return "-"
+
+
 def _print_value(value, indent: int = 0, parent_key: str | None = None) -> None:
     """Print nested dicts/lists in a readable plain-text layout."""
     prefix = " " * indent
@@ -633,7 +648,7 @@ def _print_value(value, indent: int = 0, parent_key: str | None = None) -> None:
             return
         for key, item in value.items():
             if key in _SECTION_DIVIDER_KEYS and indent in (0, 2):
-                print("–" * 50)
+                print(_divider_char() * 50)
             _print_entry(key, item, indent)
     elif isinstance(value, (list, tuple)):
         if not value:
@@ -641,7 +656,7 @@ def _print_value(value, indent: int = 0, parent_key: str | None = None) -> None:
             return
         for idx, item in enumerate(value):
             if idx > 0 and parent_key in ("adapters", "shares"):
-                print("–" * 50)
+                print(_divider_char() * 50)
             if isinstance(item, dict):
                 if not item:
                     print(f"{prefix}- (none)")
@@ -796,6 +811,10 @@ def _enter_to_stop(stop_event: threading.Event):
                     try:
                         if msvcrt.kbhit():
                             ch = msvcrt.getwch()
+                            if ch in ("\x00", "\xe0"):
+                                if msvcrt.kbhit():
+                                    msvcrt.getwch()
+                                continue
                             if ch in ("\r", "\n", "\x03"):
                                 stop_event.set()
                                 return
@@ -839,8 +858,8 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
 
     ports = _parse_ports_list(args.ports)
     duration = 0.0 if args.live else args.duration
-    if duration < 0:
-        raise ValueError("Duration must be >= 0 seconds.")
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError("Duration must be a finite number >= 0 seconds.")
 
     module = import_module(".traffic_flow", package=__package__)
     audit_class = getattr(module, "TrafficFlow")
@@ -900,19 +919,43 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
         for lim in report.get("limitations") or []:
             print(f"Note: {lim}")
 
-    if args.output is not None:
-        output_path = _prepare_output_path(args.output)
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
+    def _collect_with_interrupt() -> dict:
+        captured: list[dict] = []
+        start_wall = time.monotonic()
+        try:
             with _enter_to_stop(stop_event):
-                results = runner.audit(
+                return runner.audit(
                     ports=ports,
                     directions=args.directions,
                     protocols=args.protocols,
                     process=args.process,
                     duration=duration,
                     stop_event=stop_event,
+                    on_flow=captured.append,
                 )
+        except KeyboardInterrupt:
+            stop_event.set()
+            return {
+                "platform": getattr(runner, "system", sys.platform),
+                "mode": "Interrupted",
+                "duration_seconds": duration,
+                "elapsed_seconds": round(time.monotonic() - start_wall, 2),
+                "filters": {
+                    "ports": sorted(ports) if ports else "All",
+                    "directions": sorted(set(args.directions)) if args.directions else "All",
+                    "protocols": sorted(set(args.protocols)) if args.protocols else "All",
+                    "process": args.process or "All",
+                },
+                "flow_count": len(captured),
+                "flows": captured,
+                "limitations": ["Capture stopped early by user (Ctrl+C)."],
+            }
+
+    if args.output is not None:
+        output_path = _prepare_output_path(args.output)
+        results = _collect_with_interrupt()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
             print_results(
                 "Traffic Flow Monitor",
                 results,
@@ -923,15 +966,7 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
     elif args.json:
-        with _enter_to_stop(stop_event):
-            results = runner.audit(
-                ports=ports,
-                directions=args.directions,
-                protocols=args.protocols,
-                process=args.process,
-                duration=duration,
-                stop_event=stop_event,
-            )
+        results = _collect_with_interrupt()
         print_results("Traffic Flow Monitor", results, as_json=True)
     else:
         _stream_live()

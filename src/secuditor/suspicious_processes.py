@@ -5,7 +5,6 @@
 import glob
 import html
 import ipaddress
-import json
 import math
 import os
 import platform
@@ -115,8 +114,6 @@ class SuspiciousProcessesAudit:
     _WINDOWS_APP_PREFIXES = (
         r"C:\Program Files",
         r"C:\Program Files (x86)",
-        r"C:\Program Files\WindowsApps",
-        r"C:\ProgramData\Microsoft\Windows Defender\Platform",
     )
 
     _POSIX_SYSTEM_PREFIXES = (
@@ -196,7 +193,7 @@ class SuspiciousProcessesAudit:
     _POSIX_KNOWN_SYSTEM = frozenset({
         "systemd", "init", "sshd", "cron", "crond", "rsyslogd", "syslogd",
         "dbus-daemon", "udevd", "systemd-udevd", "systemd-journald",
-        "systemd-logind", "launchd", "logd", "configd", "mDNSResponder",
+        "systemd-logind", "launchd", "logd", "configd", "mdnsresponder",
     })
 
     _LEGIT_NETWORK_APPS = frozenset({
@@ -331,9 +328,12 @@ class SuspiciousProcessesAudit:
                 token = re.escape(parts[0])
                 if not parts[0].endswith((".exe", ".dll")) and "/" not in parts[0]:
                     token += r"(?:\.exe)?"
-                regex = re.compile(
-                    rf"(?:^|[\s\"'\\/(\[.:,;|&]){token}(?=$|[\s\"'();.,:\]|&])"
-                )
+                if parts[0].endswith("/"):
+                    regex = re.compile(rf"(?:^|[\s\"'\\/(\[.:,;|&<>]){token}")
+                else:
+                    regex = re.compile(
+                        rf"(?:^|[\s\"'\\/(\[.:,;|&]){token}(?=$|[\s\"'();.,:\]|&])"
+                    )
             compiled.append((pat, regex))
         return compiled
 
@@ -636,7 +636,11 @@ class SuspiciousProcessesAudit:
                         for line in f:
                             line = line.split("#", 1)[0].strip()
                             parts = line.split()
-                            if len(parts) >= 7:
+                            if parts and parts[0].startswith("@") and len(parts) >= 3:
+                                exe = self._extract_exec_name(" ".join(parts[2:]))
+                                if exe:
+                                    persisted.add(exe)
+                            elif len(parts) >= 7:
                                 exe = self._extract_exec_name(" ".join(parts[6:]))
                                 if exe:
                                     persisted.add(exe)
@@ -1222,7 +1226,11 @@ class SuspiciousProcessesAudit:
                     and c.laddr.port in listen_ports
                     for c in p_conns
                 )
-                outgoing = bool(ext_peers)
+                outgoing = any(
+                    c.status == psutil.CONN_ESTABLISHED
+                    and not (c.laddr and c.laddr.port in listen_ports)
+                    for c in ext_conns
+                )
 
                 is_allowlisted_net = pname in self._LEGIT_NETWORK_APPS and is_app_path
                 has_traffic = False
@@ -1294,7 +1302,6 @@ class SuspiciousProcessesAudit:
                         "pid": pid,
                         "name": pname,
                         "path": path,
-                        "norm_path": norm_path,
                         "is_system_path": is_system_path,
                         "in_suspicious_loc": in_suspicious_loc,
                         "is_cloud": is_cloud,
@@ -1320,7 +1327,6 @@ class SuspiciousProcessesAudit:
             pid = cand["pid"]
             pname = cand["name"]
             path = cand["path"]
-            norm_path = cand["norm_path"]
             is_system_path = cand["is_system_path"]
             risk = cand["risk"]
             reasons = list(cand["reasons"])
@@ -1385,7 +1391,7 @@ class SuspiciousProcessesAudit:
                         reasons.append(f"High entropy ({ent:.2f})")
 
             # Native OS system process risk reduction (never discount abused LOLBins)
-            if pid in self._SPECIAL_SYSTEM_PIDS:
+            if is_win and pid in self._SPECIAL_SYSTEM_PIDS:
                 risk = max(risk - 20, 0)
                 reasons.append("Special system process")
             elif pname in known_system and pname not in lolbins and is_system_path:
@@ -1499,6 +1505,8 @@ class SuspiciousProcessesAudit:
 SuspiciousProcesses = SuspiciousProcessesAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         SuspiciousProcessesAudit().audit(),
         indent=2,

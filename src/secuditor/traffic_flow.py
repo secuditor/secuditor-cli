@@ -5,7 +5,6 @@
 import atexit
 from collections.abc import Callable
 import ipaddress
-import json
 import os
 import platform
 import socket
@@ -13,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 
 import psutil
 
@@ -253,7 +253,6 @@ class _EtwNetworkCapture:
             "advapi32": advapi32,
             "GUID": _GUID,
             "EVENT_TRACE_PROPERTIES": _EVENT_TRACE_PROPERTIES,
-            "EVENT_RECORD": _EVENT_RECORD,
             "EVENT_TRACE_LOGFILEW": _EVENT_TRACE_LOGFILEW,
             "EVENT_RECORD_CALLBACK": EVENT_RECORD_CALLBACK,
             "BUFFER_CALLBACK": BUFFER_CALLBACK,
@@ -305,7 +304,9 @@ class _EtwNetworkCapture:
     ):
         self._on_event = on_event
         self._stop_event = stop_event
-        self._session_name = session_name or f"SecuditorCLI-NetFlow-{os.getpid()}"
+        self._session_name = (
+            session_name or f"SecuditorCLI-NetFlow-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        )
         self._lock = threading.Lock()
         self._session_handle = 0
         self._trace_handle = 0
@@ -471,6 +472,13 @@ class _EtwNetworkCapture:
                 self._stop_named_session()
         except Exception:
             pass
+        finally:
+            if self._atexit_registered:
+                try:
+                    atexit.unregister(self.stop)
+                except Exception:
+                    pass
+                self._atexit_registered = False
 
 
 class TrafficFlowAudit:
@@ -532,12 +540,19 @@ class TrafficFlowAudit:
         except Exception:
             return "N/A"
 
+    @staticmethod
+    def _fmt_endpoint(ip: str, port: int) -> str:
+        if ":" in ip and not ip.startswith("["):
+            return f"[{ip}]:{port}"
+        return f"{ip}:{port}"
+
     @classmethod
     def _is_noise_ip_or_port(cls, r_ip: str | None, l_port: int | None, r_port: int | None) -> bool:
         if r_ip:
-            if r_ip.startswith("fe80:") or r_ip in ("::", "::1", "0.0.0.0"):
+            r_low = r_ip.lower()
+            if r_low.startswith("fe80:") or r_low in ("::", "::1", "0.0.0.0"):
                 return True
-            if r_ip.startswith(("127.", "169.254.")):
+            if r_low.startswith(("127.", "169.254.")):
                 return True
         if l_port in cls.NOISE_PORTS or r_port in cls.NOISE_PORTS:
             return True
@@ -660,14 +675,17 @@ class TrafficFlowAudit:
             if self._is_noise_ip_or_port(r_ip, l_port, r_port):
                 return
 
-            try:
-                r_obj = ipaddress.ip_address(r_ip)
-                if local_subnet is not None and r_obj.version == 4 and r_obj in local_subnet:
-                    disp_dir = "LAN"
-                else:
+            if direction == "IN":
+                disp_dir = "IN"
+            else:
+                try:
+                    r_obj = ipaddress.ip_address(r_ip)
+                    if local_subnet is not None and r_obj.version == 4 and r_obj in local_subnet:
+                        disp_dir = "LAN"
+                    else:
+                        disp_dir = direction
+                except ValueError:
                     disp_dir = direction
-            except ValueError:
-                disp_dir = direction
 
             proc_name = _cached_proc(pid)
             if not self._matches_filters(
@@ -683,8 +701,8 @@ class TrafficFlowAudit:
             if len(seen) > 5000:
                 seen.clear()
 
-            src = f"{l_ip}:{l_port}"
-            dst = f"{r_ip}:{r_port}"
+            src = self._fmt_endpoint(l_ip, l_port)
+            dst = self._fmt_endpoint(r_ip, r_port)
             if disp_dir == "IN":
                 src, dst = dst, src
             detail = f"{action}, {size}B" if size > 0 else action
@@ -733,6 +751,7 @@ class TrafficFlowAudit:
         finally:
             proc_done.set()
             capture.stop()
+            watcher.join(timeout=1.0)
         return True
 
     def _run_polling_capture(
@@ -788,9 +807,9 @@ class TrafficFlowAudit:
                     if l_ip in ("127.0.0.1", "::1", "0.0.0.0", "::"):
                         continue
                     direction = "LISTEN"
-                    src = f"{l_ip}:{l_port}"
+                    src = self._fmt_endpoint(l_ip, l_port)
                     dst = "*:*"
-                elif r_ip:
+                else:
                     direction = self._detect_direction(
                         l_ip,
                         r_ip,
@@ -798,14 +817,10 @@ class TrafficFlowAudit:
                         listening_ports=listening_ports,
                         local_subnet=local_subnet,
                     )
-                    src = f"{l_ip}:{l_port}"
-                    dst = f"{r_ip}:{r_port}"
+                    src = self._fmt_endpoint(l_ip, l_port)
+                    dst = self._fmt_endpoint(r_ip, r_port)
                     if direction == "IN":
                         src, dst = dst, src
-                else:
-                    direction = "LOCAL"
-                    src = f"{l_ip}:{l_port}"
-                    dst = "*:*"
 
                 proc_name = self._get_process_name(conn.pid)
                 if not self._matches_filters(
@@ -966,4 +981,6 @@ class TrafficFlowAudit:
 TrafficFlow = TrafficFlowAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(TrafficFlowAudit().audit(duration=5.0), indent=2, ensure_ascii=False))

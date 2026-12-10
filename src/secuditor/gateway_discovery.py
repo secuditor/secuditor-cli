@@ -5,7 +5,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import ipaddress
-import json
 import os
 import platform
 import re
@@ -507,28 +506,24 @@ class GatewayDiscoveryAudit:
         ping_reply: str | None = None,
     ) -> str:
         """Resolve gateway vendor from MAC OUI, local-admin bit, or TTL fallback."""
-        if not mac:
-            return "Unknown"
-
-        norm_mac = self._normalize_mac(mac)
-        if not norm_mac:
-            return "Unknown"
+        norm_mac = self._normalize_mac(mac) if mac else None
 
         vendor = "Unknown"
-        try:
-            first_byte = int(norm_mac.split(":", 1)[0], 16)
-            if first_byte & 0b00000010:
-                vendor = "Virtual/Software MAC"
-        except ValueError:
-            pass
+        if norm_mac:
+            try:
+                first_byte = int(norm_mac.split(":", 1)[0], 16)
+                if first_byte & 0b00000010:
+                    vendor = "Virtual/Software MAC"
+            except ValueError:
+                pass
 
-        if vendor == "Unknown":
-            oui = norm_mac[:8].upper()
-            vendor = (
-                self._BUILTIN_OUI_PREFIXES.get(oui)
-                or self._lookup_system_oui(oui)
-                or "Unknown"
-            )
+            if vendor == "Unknown":
+                oui = norm_mac[:8].upper()
+                vendor = (
+                    self._BUILTIN_OUI_PREFIXES.get(oui)
+                    or self._lookup_system_oui(oui)
+                    or "Unknown"
+                )
 
         if vendor == "Unknown" and (ping_reply or device_ip):
             reply = ping_reply if ping_reply is not None else self.ping_device(device_ip)
@@ -722,7 +717,11 @@ class GatewayDiscoveryAudit:
                         return candidate
             except ssl.SSLError:
                 continue
-            except (urllib.error.URLError, OSError, ValueError):
+            except urllib.error.URLError as err:
+                if isinstance(err.reason, ssl.SSLError):
+                    continue
+                break
+            except (OSError, ValueError):
                 break
         return "Unavailable"
 
@@ -868,6 +867,8 @@ GatewayDiscovery = GatewayDiscoveryAudit
 GatewayAudit = GatewayDiscoveryAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         GatewayDiscoveryAudit().audit(),
         indent=2,

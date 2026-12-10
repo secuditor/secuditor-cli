@@ -3,7 +3,6 @@
 """Cross-platform network adapter and configuration discovery."""
 
 import ipaddress
-import json
 import platform
 import re
 import shutil
@@ -88,9 +87,6 @@ class NetworkSettingsAudit:
                             "version": 6,
                             "prefix_length": None,
                         })
-
-                elif getattr(psutil, "AF_LINK", None) == address.family:
-                    pass
 
             result[name] = entries
 
@@ -184,29 +180,24 @@ class NetworkSettingsAudit:
                 return self._parse_windows_gateways(routes)
 
         elif self.system == "Linux":
-            output = self._run(["ip", "route", "show", "default"])
-            if output:
-                for line in output.splitlines():
-                    parts = line.split()
-                    if "via" in parts and "dev" in parts:
-                        gateway = parts[parts.index("via") + 1]
-                        interface = parts[parts.index("dev") + 1]
-                        gateways.setdefault(interface, []).append(gateway)
-
-            output6 = self._run(["ip", "-6", "route", "show", "default"])
-            if output6:
-                for line in output6.splitlines():
-                    parts = line.split()
-                    if "via" in parts and "dev" in parts:
-                        gateway = parts[parts.index("via") + 1]
-                        interface = parts[parts.index("dev") + 1]
-                        gateways.setdefault(interface, []).append(gateway)
+            for cmd in (
+                ["ip", "route", "show", "default"],
+                ["ip", "-6", "route", "show", "default"],
+            ):
+                output = self._run(cmd)
+                if output:
+                    for line in output.splitlines():
+                        parts = line.split()
+                        if "via" in parts and "dev" in parts:
+                            via_idx = parts.index("via")
+                            dev_idx = parts.index("dev")
+                            if via_idx + 1 < len(parts) and dev_idx + 1 < len(parts):
+                                gateway = parts[via_idx + 1]
+                                interface = parts[dev_idx + 1]
+                                gateways.setdefault(interface, []).append(gateway)
 
         elif self.system == "Darwin":
-            for family, flag in (
-                (4, "-inet"),
-                (6, "-inet6"),
-            ):
+            for flag in ("-inet", "-inet6"):
                 output = self._run(["route", "-n", "get", flag, "default"])
                 if not output:
                     continue
@@ -239,7 +230,7 @@ class NetworkSettingsAudit:
         if cleaned.startswith("fec0:0:0:"):
             return False
         try:
-            addr = ipaddress.ip_address(value)
+            addr = ipaddress.ip_address(cleaned)
         except ValueError:
             return False
         return addr not in cls._EXCLUDED_DNS_NETWORK
@@ -269,7 +260,7 @@ class NetworkSettingsAudit:
                         if self._is_valid_dns_server(value):
                             servers.append(value)
 
-            if not output:
+            if not servers:
                 servers.extend(
                     s for s in self._parse_resolv_conf()
                     if self._is_valid_dns_server(s)
@@ -497,10 +488,6 @@ class NetworkSettingsAudit:
                         interfaces.append(current)
 
             if interfaces:
-                if unavailable_reason:
-                    for item in interfaces:
-                        item.setdefault("ssid", None)
-                        item["note"] = unavailable_reason
                 return interfaces
 
             if ps_wifi is not None:
@@ -628,7 +615,11 @@ class NetworkSettingsAudit:
                 "dhcp_servers": (
                     dhcp_by_adapter.get(name, {})
                     if dhcp_by_adapter is not None
-                    else dhcp_servers
+                    else (
+                        ({name: dhcp_servers[name]} if name in dhcp_servers else {})
+                        if self.system != "Windows"
+                        else dhcp_servers
+                    )
                 ),
                 "wifi": next(
                     (item for item in (wifi or [])
@@ -654,6 +645,8 @@ class NetworkSettingsAudit:
 NetworkSettings = NetworkSettingsAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         NetworkSettingsAudit().audit(),
         indent=2,

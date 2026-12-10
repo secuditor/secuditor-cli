@@ -353,7 +353,7 @@ class WifiSecurityAudit:
         by_ssid: dict[str, list[dict]] = {}
         for entry in bss_entries:
             ssid = entry.get("ssid", "")
-            if not ssid or ssid == "<Hidden SSID>":
+            if not ssid or ssid in ("<Hidden SSID>", "<redacted>"):
                 continue
             by_ssid.setdefault(ssid, []).append(entry)
 
@@ -642,42 +642,39 @@ class WifiSecurityAudit:
                         h_client, ctypes.byref(guid_copy), 7, None,
                         ctypes.byref(data_size), ctypes.byref(p_conn), None,
                     )
-                    if (
-                        q_rc == 0
-                        and p_conn.value
-                        and data_size.value >= ctypes.sizeof(_WLAN_CONNECTION_ATTRIBUTES)
-                    ):
+                    if q_rc == 0 and p_conn.value:
                         try:
-                            conn = _WLAN_CONNECTION_ATTRIBUTES.from_address(p_conn.value)
-                            assoc = conn.wlanAssociationAttributes
-                            sec = conn.wlanSecurityAttributes
-                            ssid_len = min(int(assoc.dot11Ssid.uSSIDLength), 32)
-                            ssid = self._sanitize_ssid(bytes(assoc.dot11Ssid.ucSSID[:ssid_len]))
-                            bssid = self._format_bssid(assoc.dot11Bssid)
-                            auth = self._AUTH_NAMES.get(
-                                sec.dot11AuthAlgorithm, f"Auth({sec.dot11AuthAlgorithm})"
-                            )
-                            cipher = self._CIPHER_NAMES.get(
-                                sec.dot11CipherAlgorithm, f"Cipher({sec.dot11CipherAlgorithm})"
-                            )
-                            phy = self._PHY_NAMES.get(
-                                assoc.dot11PhyType, f"PHY({assoc.dot11PhyType})"
-                            )
-                            grade, risk = self._grade_security(auth, cipher)
-                            result["current_connections"].append({
-                                "adapter": desc,
-                                "ssid": ssid,
-                                "bssid": bssid,
-                                "vendor": self._lookup_bssid_vendor(bssid),
-                                "auth": auth,
-                                "cipher": cipher,
-                                "grade": grade,
-                                "risk": risk,
-                                "signal_pct": int(assoc.wlanSignalQuality),
-                                "phy": phy,
-                                "rx_mbps": round(assoc.ulRxRate / 1000.0, 1),
-                                "tx_mbps": round(assoc.ulTxRate / 1000.0, 1),
-                            })
+                            if data_size.value >= ctypes.sizeof(_WLAN_CONNECTION_ATTRIBUTES):
+                                conn = _WLAN_CONNECTION_ATTRIBUTES.from_address(p_conn.value)
+                                assoc = conn.wlanAssociationAttributes
+                                sec = conn.wlanSecurityAttributes
+                                ssid_len = min(int(assoc.dot11Ssid.uSSIDLength), 32)
+                                ssid = self._sanitize_ssid(bytes(assoc.dot11Ssid.ucSSID[:ssid_len]))
+                                bssid = self._format_bssid(assoc.dot11Bssid)
+                                auth = self._AUTH_NAMES.get(
+                                    sec.dot11AuthAlgorithm, f"Auth({sec.dot11AuthAlgorithm})"
+                                )
+                                cipher = self._CIPHER_NAMES.get(
+                                    sec.dot11CipherAlgorithm, f"Cipher({sec.dot11CipherAlgorithm})"
+                                )
+                                phy = self._PHY_NAMES.get(
+                                    assoc.dot11PhyType, f"PHY({assoc.dot11PhyType})"
+                                )
+                                grade, risk = self._grade_security(auth, cipher)
+                                result["current_connections"].append({
+                                    "adapter": desc,
+                                    "ssid": ssid,
+                                    "bssid": bssid,
+                                    "vendor": self._lookup_bssid_vendor(bssid),
+                                    "auth": auth,
+                                    "cipher": cipher,
+                                    "grade": grade,
+                                    "risk": risk,
+                                    "signal_pct": int(assoc.wlanSignalQuality),
+                                    "phy": phy,
+                                    "rx_mbps": round(assoc.ulRxRate / 1000.0, 1),
+                                    "tx_mbps": round(assoc.ulTxRate / 1000.0, 1),
+                                })
                         finally:
                             wlan.WlanFreeMemory(p_conn)
                     elif q_rc == 5:
@@ -861,16 +858,19 @@ class WifiSecurityAudit:
             "warnings": [],
         }
 
-        if shutil.which("nmcli"):
-            dev_out = self._run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"])
-            if dev_out:
-                for line in dev_out.splitlines():
-                    parts = self._split_nmcli_escaped(line)
-                    if len(parts) >= 3 and parts[1].strip().lower() == "wifi":
-                        result["interfaces"].append({
-                            "description": parts[0].strip(),
-                            "state": parts[2].strip().capitalize(),
-                        })
+        dev_out = (
+            self._run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"])
+            if shutil.which("nmcli")
+            else None
+        )
+        if dev_out is not None:
+            for line in dev_out.splitlines():
+                parts = self._split_nmcli_escaped(line)
+                if len(parts) >= 3 and parts[1].strip().lower() == "wifi":
+                    result["interfaces"].append({
+                        "description": parts[0].strip(),
+                        "state": parts[2].strip().capitalize(),
+                    })
 
             if not result["interfaces"]:
                 result["status"] = "no_adapter"
@@ -1028,27 +1028,48 @@ class WifiSecurityAudit:
             return result
 
         def _parse_sec(raw_s: str) -> tuple[str, str]:
-            s = (raw_s or "").replace("spairport_security_mode_", "").lower()
-            if not s or "none" in s or "open" in s:
+            s = (raw_s or "").replace("spairport_security_mode_", "").strip().lower()
+            if not s or "redacted" in s or "unknown" in s:
+                return "Unknown", "Unknown"
+            if "owe" in s or "enhanced_open" in s or "enhanced open" in s:
+                return "OWE (Enhanced Open)", "AES-CCMP"
+            if "none" in s or s == "open" or "open_" in s:
                 return "Open", "None"
             if "wep" in s:
                 return "WEP", "WEP"
             if "wpa3" in s and "wpa2" in s:
-                return "WPA2/WPA3-Personal", "AES-CCMP"
+                return (
+                    "WPA2/WPA3-Enterprise" if "enterprise" in s else "WPA2/WPA3-Personal",
+                    "AES-CCMP",
+                )
             if "wpa3" in s:
                 return "WPA3-Enterprise" if "enterprise" in s else "WPA3-Personal (SAE)", "AES-CCMP"
             if "wpa2" in s:
                 return "WPA2-Enterprise" if "enterprise" in s else "WPA2-Personal", "AES-CCMP"
             if "wpa" in s:
                 return "WPA-Personal", "TKIP"
-            return raw_s or "Unknown", "Unknown"
+            return raw_s, "Unknown"
+
+        def _parse_rate(raw_rate) -> float:
+            if raw_rate is None:
+                return 0.0
+            try:
+                return float(raw_rate)
+            except (TypeError, ValueError):
+                m = re.search(r"(\d+(?:\.\d+)?)", str(raw_rate))
+                return float(m.group(1)) if m else 0.0
 
         airports = data.get("SPAirPortDataType") or []
         for entry in airports:
             for iface in entry.get("spairport_airport_interfaces") or []:
                 name = iface.get("_name") or "en0"
-                raw_status = str(iface.get("spairport_status_information") or "")
-                connected = "connected" in raw_status.lower()
+                raw_status = str(iface.get("spairport_status_information") or "").lower()
+                connected = (
+                    "connected" in raw_status
+                    and "not_connected" not in raw_status
+                    and "not connected" not in raw_status
+                    and "disconnected" not in raw_status
+                )
                 result["interfaces"].append({
                     "description": name,
                     "state": "Connected" if connected else "Disconnected",
@@ -1079,7 +1100,7 @@ class WifiSecurityAudit:
                         "signal_pct": sig_pct,
                         "phy": str(cur.get("spairport_network_phymode") or ""),
                         "rx_mbps": 0.0,
-                        "tx_mbps": float(cur.get("spairport_network_rate") or 0.0),
+                        "tx_mbps": _parse_rate(cur.get("spairport_network_rate")),
                     })
 
                 for net in iface.get("spairport_airport_other_local_wireless_networks") or []:
@@ -1095,9 +1116,17 @@ class WifiSecurityAudit:
                     ch_raw = str(net.get("spairport_network_channel") or "?")
                     ch_m = re.search(r"(\d+)", ch_raw)
                     channel = ch_m.group(1) if ch_m else "?"
-                    band = "5 GHz" if "5ghz" in ch_raw.lower() else (
-                        "6 GHz" if "6ghz" in ch_raw.lower() else "2.4 GHz"
-                    )
+                    ch_low = ch_raw.lower()
+                    if re.search(r"6\s*ghz", ch_low):
+                        band = "6 GHz"
+                    elif re.search(r"5\s*ghz", ch_low):
+                        band = "5 GHz"
+                    elif re.search(r"2\.4\s*ghz", ch_low):
+                        band = "2.4 GHz"
+                    elif channel.isdigit():
+                        band = "5 GHz" if int(channel) > 14 else "2.4 GHz"
+                    else:
+                        band = "Unknown"
                     sig_noise = str(net.get("spairport_signal_noise") or "")
                     sig_m = re.search(r"(-?\d+)\s*dBm", sig_noise)
                     rssi = int(sig_m.group(1)) if sig_m else -100
@@ -1287,6 +1316,11 @@ class WifiSecurityAudit:
                         )
                     lines.append(f"  Link:       {' | '.join(link_parts)}")
             if view == "current":
+                if report.get("location_blocked"):
+                    lines.append("")
+                    lines.append(
+                        "[!] Active Wi-Fi details were restricted by OS Location privacy settings."
+                    )
                 return "\n".join(lines)
             lines.append("")
 

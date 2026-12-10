@@ -69,7 +69,7 @@ def _eval_remote_value(element: str, raw_val: str | None, reference: str = "Remo
     val = str(raw_val).strip()
     low = val.lower()
 
-    if low in ("unknown", "unavailable", ""):
+    if low in ("unknown", "unavailable", "") or "unknown risk" in low:
         return _row(element, "Unknown", reference, "N/A")
     if low.startswith("disabled") or low in ("not detected", "stopped", "remote disabled"):
         return _row(element, "Disabled", reference, "Pass")
@@ -189,15 +189,19 @@ def build_summary_report(
             rows.append(_row("Endpoint Protection", "Inactive", inactive_prod, "Fail"))
         elif not is_win and end_checks.get("Mandatory Access Control"):
             mac_val = str(end_checks["Mandatory Access Control"])
-            mac_ok = any(t in mac_val.lower() for t in ("enabled", "enforcing"))
-            rows.append(
-                _row(
-                    "Endpoint Protection",
-                    "Operates" if mac_ok else "Inactive",
-                    mac_val,
-                    "Pass" if mac_ok else "Fail",
+            mac_low = mac_val.lower()
+            if mac_low in ("unknown", "unavailable", "n/a"):
+                rows.append(_row("Endpoint Protection", "Unknown", "Not Verified", "N/A"))
+            else:
+                mac_ok = any(t in mac_low for t in ("enabled", "enforcing"))
+                rows.append(
+                    _row(
+                        "Endpoint Protection",
+                        "Operates" if mac_ok else "Inactive",
+                        mac_val,
+                        "Pass" if mac_ok else "Fail",
+                    )
                 )
-            )
         else:
             rows.append(_row("Endpoint Protection", "Unknown", "Not Verified", "N/A"))
 
@@ -210,7 +214,12 @@ def build_summary_report(
             rows.append(_row("Host-based Firewall", "Operates", fw_prod or "Host Firewall", "Pass"))
         elif "partially" in fw_low:
             rows.append(_row("Host-based Firewall", "Partial", fw_prod or "Host Firewall", "Fail"))
-        elif fw_st.lower() in ("off", "disabled", "inactive") or "off" in fw_low:
+        elif fw_st.lower() in ("off", "disabled", "inactive") or fw_low in (
+            "off",
+            "disabled",
+            "inactive",
+            "not detected",
+        ):
             rows.append(_row("Host-based Firewall", "Inactive", fw_prod or "Host Firewall", "Fail"))
         else:
             rows.append(_row("Host-based Firewall", "Unknown", fw_prod or "Host Firewall", "N/A"))
@@ -317,7 +326,7 @@ def build_summary_report(
         ):
             if key in end_checks:
                 sr = str(end_checks.get(key) or "Unknown").lower()
-                if sr.startswith(("enabled", "available")):
+                if sr.startswith(("enabled", "available", "configured")):
                     rows.append(_row("System Restore", "Operates", ref_name, "Pass"))
                 elif sr.startswith(("disabled", "not detected")):
                     rows.append(_row("System Restore", "Inactive", ref_name, "Fail"))

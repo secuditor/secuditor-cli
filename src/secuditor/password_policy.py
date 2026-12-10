@@ -35,10 +35,11 @@ class PasswordPolicyAudit:
         self.system = platform.system()
 
     def _run(self, args):
-        return run_command(args, timeout=self.timeout)
+        extra_env = {"LC_ALL": "C"} if self.system != "Windows" else None
+        return run_command(args, timeout=self.timeout, extra_env=extra_env)
 
     @staticmethod
-    def _setting(value=None, status="unknown", source=None):
+    def _setting(value=None, status="unknown"):
         return {
             "value": value,
             "status": status,
@@ -712,7 +713,7 @@ class PasswordPolicyAudit:
 
         for source_key, target_key in mapping.items():
             raw = login_defs.get(source_key)
-            if raw is not None and raw.lstrip("-").isdigit():
+            if raw is not None and re.fullmatch(r"-?\d+", raw):
                 report["settings"][target_key] = self._setting(
                     int(raw), "detected"
                 )
@@ -804,7 +805,7 @@ class PasswordPolicyAudit:
                         if "=" not in line:
                             continue
                         key, val = [part.strip() for part in line.split("=", 1)]
-                        if val.lstrip("-").isdigit():
+                        if re.fullmatch(r"-?\d+", val):
                             pwquality_cfg[key] = int(val)
             except OSError:
                 continue

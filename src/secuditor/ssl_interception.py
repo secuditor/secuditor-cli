@@ -3,7 +3,7 @@
 """Cross-platform SSL/TLS interception and certificate trust inspection."""
 
 import hashlib
-import json
+import ipaddress
 import os
 import platform
 import re
@@ -72,57 +72,6 @@ LEGIT_ISSUERS = (
     "Skyhigh Security",
 )
 
-PUBLIC_CAS = (
-    "DigiCert",
-    "Let's Encrypt",
-    "GlobalSign",
-    "Entrust",
-    "Sectigo",
-    "GoDaddy",
-    "Google Trust Services",
-    "Microsoft RSA TLS CA",
-    "Microsoft Azure TLS Issuing CA",
-    "Cloudflare Inc ECC CA",
-    "Cloudflare Inc RSA CA",
-    "Atos",
-    "Apple",
-    "Amazon",
-    "Internet Security Research Group",
-    "Starfield",
-    "Comodo",
-    "Izenpe",
-    "QuoVadis",
-    "UserTrust",
-    "Buypass",
-    "SwissSign",
-    "Trustwave",
-    "Amazon Trust Services",
-    "GeoTrust",
-    "IdenTrust",
-    "Certum",
-    "ZeroSSL",
-    "Secom",
-    "AC Camerfirma",
-    "T-Systems",
-    "SSL.com",
-    "TrustAsia",
-    "HARICA",
-    "Actalis",
-    "ACCV",
-    "ISRG",
-    "AC Raíz Certicámara",
-    "E-Tugra",
-    "Certigna",
-    "XRamp",
-    "OISTE",
-    "CFCA",
-    "Telia",
-    "eMudhra",
-    "D-TRUST",
-    "ANF Autoridad de Certificación",
-    "ANF AC",
-)
-
 
 class SSLInterceptionAudit:
     """Inspect TLS certificates to detect transparent SSL/TLS interception."""
@@ -141,6 +90,11 @@ class SSLInterceptionAudit:
             return False
         if h == p:
             return True
+        try:
+            if ipaddress.ip_address(h.strip("[]")) == ipaddress.ip_address(p.strip("[]")):
+                return True
+        except ValueError:
+            pass
         if p.startswith("*."):
             base = p[2:]
             if (
@@ -196,14 +150,18 @@ class SSLInterceptionAudit:
         if not text:
             return None
         chosen = None
-        if "=" in text and "://" not in text:
+        if "=" in text:
             parts = {}
             for seg in text.split(";"):
-                if "=" in seg:
-                    k, v = seg.split("=", 1)
-                    parts[k.strip().lower()] = v.strip()
-            chosen = parts.get("https") or parts.get("http")
-        else:
+                seg = seg.strip()
+                if not seg:
+                    continue
+                kv_match = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)=(.+)$", seg)
+                if kv_match:
+                    parts[kv_match.group(1).strip().lower()] = kv_match.group(2).strip()
+            if parts:
+                chosen = parts.get("https") or parts.get("http")
+        if chosen is None and "=" not in text:
             chosen = text.split(";")[0].strip()
         if not chosen:
             return None
@@ -211,6 +169,8 @@ class SSLInterceptionAudit:
             chosen = f"http://{chosen}"
         try:
             u = urlparse(chosen)
+            if (u.scheme or "").lower() not in ("http", "https"):
+                return None
             if u.hostname:
                 return u.hostname, int(u.port or 8080)
         except Exception:
@@ -297,9 +257,10 @@ class SSLInterceptionAudit:
         p_host, p_port = proxy
         sock = socket.create_connection((p_host, p_port), timeout=self.timeout)
         try:
+            host_hdr = f"[{host}]" if ":" in host and not host.startswith("[") else host
             req = (
-                f"CONNECT {host}:{port} HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
+                f"CONNECT {host_hdr}:{port} HTTP/1.1\r\n"
+                f"Host: {host_hdr}:{port}\r\n"
                 f"Proxy-Connection: Keep-Alive\r\n\r\n"
             )
             sock.sendall(req.encode("ascii", errors="ignore"))
@@ -312,12 +273,14 @@ class SSLInterceptionAudit:
             first_line = resp.split(b"\r\n", 1)[0].decode(
                 "latin-1", errors="replace"
             )
-            if " 407 " in first_line:
+            status_match = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b", first_line)
+            status_code = int(status_match.group(1)) if status_match else None
+            if status_code == 407:
                 sock.close()
                 raise self._ProxyAuthRequiredError(
                     "HTTPS proxy requires authentication (HTTP 407)"
                 )
-            if " 200 " not in first_line:
+            if status_code != 200 or b"\r\n\r\n" not in resp:
                 sock.close()
                 raise OSError(
                     f"Proxy CONNECT failed: {first_line.strip() or 'no response'}"
@@ -496,9 +459,11 @@ class SSLInterceptionAudit:
             common_name = cn_attrs[0].value if cn_attrs else ""
 
             try:
-                san = cert.extensions.get_extension_for_class(
+                san_ext = cert.extensions.get_extension_for_class(
                     x509.SubjectAlternativeName
-                ).value.get_values_for_type(x509.DNSName)
+                ).value
+                san = list(san_ext.get_values_for_type(x509.DNSName))
+                san.extend(str(ip) for ip in san_ext.get_values_for_type(x509.IPAddress))
             except x509.ExtensionNotFound:
                 san = []
 
@@ -687,6 +652,8 @@ SSLInterception = SSLInterceptionAudit
 SSLInspection = SSLInterceptionAudit
 
 if __name__ == "__main__":
+    import json
+
     print(json.dumps(
         SSLInterceptionAudit().audit(),
         indent=2,

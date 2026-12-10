@@ -122,7 +122,7 @@ class SystemSettingsAudit:
             with open("/etc/os-release", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     if line.startswith("PRETTY_NAME="):
-                        return line.split("=", 1)[1].strip().strip('"')
+                        return line.split("=", 1)[1].strip().strip("\"'")
         except OSError:
             pass
         return None
@@ -287,8 +287,14 @@ class SystemSettingsAudit:
                             re.IGNORECASE,
                         ):
                             continue
-                        parts = line.split(":", 2)
-                        desc = parts[2].strip() if len(parts) >= 3 else line.strip()
+                        desc = re.sub(
+                            r"^(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]\s+[^:]+:\s*",
+                            "",
+                            line,
+                        ).strip()
+                        if desc == line.strip():
+                            parts = line.split(":", 2)
+                            desc = parts[2].strip() if len(parts) >= 3 else line.strip()
                         if desc and desc not in models:
                             models.append(desc)
                             maker = desc.split()[0]
@@ -425,52 +431,6 @@ class SystemSettingsAudit:
             "Resources": resources,
             "Disks": disks,
         }
-
-    def scan_network_adapters(self):
-        stats = psutil.net_if_stats()
-        addresses = psutil.net_if_addrs()
-        adapters = []
-
-        for name, entries in addresses.items():
-            mac = None
-            ips = []
-
-            for entry in entries:
-                if entry.family == getattr(psutil, "AF_LINK", object()):
-                    if entry.address:
-                        candidate = entry.address.strip().replace("-", ":").lower()
-                        if (
-                            re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", candidate)
-                            and candidate not in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
-                        ):
-                            mac = candidate
-                elif entry.family == socket.AF_INET:
-                    ips.append({
-                        "address": entry.address,
-                        "family": "IPv4",
-                        "netmask": entry.netmask,
-                    })
-                elif entry.family == socket.AF_INET6:
-                    ips.append({
-                        "address": entry.address.split("%", 1)[0],
-                        "family": "IPv6",
-                        "netmask": entry.netmask,
-                    })
-
-            stat = stats.get(name)
-
-            adapters.append({
-                "name": name,
-                "status": (
-                    "up" if stat and stat.isup
-                    else "down" if stat
-                    else "unknown"
-                ),
-                "mac_address": mac,
-                "addresses": ips,
-            })
-
-        return adapters
 
     def _windows_hardware(self):
         """Discover present hardware using a single PowerShell query on Windows."""

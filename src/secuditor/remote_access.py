@@ -2,6 +2,7 @@
 
 """Cross-platform remote access services and protocol exposure audit."""
 
+import glob
 import json
 import os
 import platform
@@ -87,10 +88,9 @@ class RemoteAccessAudit:
             "$smb_svc = Get-Service -Name LanmanServer -ErrorAction SilentlyContinue; "
             "$smb_cfg = $null; "
             "try { $smb_cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue "
-            "| Select-Object EnableSMB2Protocol,RequireSecuritySignature,EnableSecuritySignature,"
+            "| Select-Object EnableSMB2Protocol,RequireSecuritySignature,"
             "EncryptData,RejectUnencryptedAccess,EnableStrictNameChecking,"
-            "EnableAuthenticateUserSharing,NullSessionShares,NullSessionPipes,"
-            "SmbServerNameHardeningLevel } catch {}; "
+            "EnableAuthenticateUserSharing,NullSessionShares } catch {}; "
             "$smb_reg = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' "
             "-ErrorAction SilentlyContinue; "
             "$smb2 = [PSCustomObject]@{ "
@@ -306,7 +306,6 @@ class RemoteAccessAudit:
             "connectable": False,
             "discoverable": False,
             "connected_count": 0,
-            "paired_count": 0,
             "unauthenticated_connected": 0,
         }
         try:
@@ -451,9 +450,6 @@ class RemoteAccessAudit:
                                 seen_addrs.add(addr)
                                 is_conn = bool(di.fConnected)
                                 is_auth = bool(di.fAuthenticated)
-                                is_rem = bool(di.fRemembered)
-                                if is_auth or is_rem:
-                                    state["paired_count"] += 1
                                 if is_conn:
                                     state["connected_count"] += 1
                                     if not is_auth:
@@ -1157,18 +1153,19 @@ class RemoteAccessAudit:
         result["FTP Service"] = self._windows_ftp_service()
 
         # 9. Rsync Service
-        rsync_info = ps_data.get("rsync")
-        if rsync_info is None:
-            result["Rsync Service"] = "Not Detected"
-        elif isinstance(rsync_info, dict):
-            st = str(rsync_info.get("State") or "")
-            sm = str(rsync_info.get("StartMode") or "")
-            if st == "Running":
-                result["Rsync Service"] = "Running"
-            elif sm == "Disabled":
-                result["Rsync Service"] = "Disabled"
-            elif st == "Stopped":
-                result["Rsync Service"] = "Stopped"
+        if "rsync" in ps_data:
+            rsync_info = ps_data.get("rsync")
+            if rsync_info is None:
+                result["Rsync Service"] = "Not Detected"
+            elif isinstance(rsync_info, dict):
+                st = str(rsync_info.get("State") or "")
+                sm = str(rsync_info.get("StartMode") or "")
+                if st == "Running":
+                    result["Rsync Service"] = "Running"
+                elif sm == "Disabled":
+                    result["Rsync Service"] = "Disabled"
+                elif st == "Stopped":
+                    result["Rsync Service"] = "Stopped"
 
         # 10. RPC Print Spooler
         sp_qc = self._run_raw(["sc.exe", "qc", "Spooler"]).upper()
@@ -1177,6 +1174,8 @@ class RemoteAccessAudit:
             result["RPC Print Spooler"] = "Unknown"
         elif "DISABLED" in sp_qc or "STOPPED" in sp_q or "1060" in sp_qc:
             result["RPC Print Spooler"] = "Disabled"
+        elif "RUNNING" not in sp_q and "START_TYPE" not in sp_qc:
+            result["RPC Print Spooler"] = "Unknown"
         else:
             rem_rpc = read_registry_value(
                 "HKLM",
@@ -1279,30 +1278,33 @@ class RemoteAccessAudit:
         # 13. NetBIOS
         ipconfig_out = self._run(["ipconfig.exe", "/all"])
         if ipconfig_out:
+            nb_statuses = []
             for line in ipconfig_out.splitlines():
                 if "NetBIOS over Tcpip" in line:
                     nb_status = line.split(":", 1)[-1].strip()
-                    if nb_status.lower() == "enabled":
-                        result["NetBIOS"] = "Enabled, Legacy default"
-                    elif nb_status.lower() == "disabled":
-                        result["NetBIOS"] = "Disabled"
-                    else:
-                        result["NetBIOS"] = nb_status
-                    break
+                    if nb_status:
+                        nb_statuses.append(nb_status)
+            if any(s.lower() == "enabled" for s in nb_statuses):
+                result["NetBIOS"] = "Enabled, Legacy default"
+            elif nb_statuses and all(s.lower() == "disabled" for s in nb_statuses):
+                result["NetBIOS"] = "Disabled"
+            elif nb_statuses:
+                result["NetBIOS"] = nb_statuses[0]
 
         # 14. UPnPHost
-        upnp_info = ps_data.get("upnp")
-        if upnp_info is None:
-            result["UPnPHost"] = "Not Detected"
-        elif isinstance(upnp_info, dict):
-            st = str(upnp_info.get("State") or "")
-            sm = str(upnp_info.get("StartMode") or "")
-            if st == "Running":
-                result["UPnPHost"] = "Running, Moderate Risk"
-            elif sm == "Disabled":
-                result["UPnPHost"] = "Disabled"
-            elif st == "Stopped":
-                result["UPnPHost"] = "Stopped"
+        if "upnp" in ps_data:
+            upnp_info = ps_data.get("upnp")
+            if upnp_info is None:
+                result["UPnPHost"] = "Not Detected"
+            elif isinstance(upnp_info, dict):
+                st = str(upnp_info.get("State") or "")
+                sm = str(upnp_info.get("StartMode") or "")
+                if st == "Running":
+                    result["UPnPHost"] = "Running, Moderate Risk"
+                elif sm == "Disabled":
+                    result["UPnPHost"] = "Disabled"
+                elif st == "Stopped":
+                    result["UPnPHost"] = "Stopped"
 
         # 15. Bluetooth
         bt_data = ps_data.get("bluetooth")
@@ -1347,18 +1349,44 @@ class RemoteAccessAudit:
             ip in ("127.0.0.1", "::1", "127.0.0.53") for ip in ips
         )
 
-    @staticmethod
-    def _parse_sshd_config(path="/etc/ssh/sshd_config"):
+    @classmethod
+    def _parse_sshd_config(cls, path="/etc/ssh/sshd_config", _seen=None):
+        """Parse OpenSSH sshd_config using first-wins semantics, global scope, and Include."""
         settings = {}
+        seen = set() if _seen is None else _seen
+        real = os.path.realpath(path)
+        if real in seen:
+            return settings
+        seen.add(real)
+        base_dir = os.path.dirname(path) or "/etc/ssh"
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.split("#", 1)[0].strip()
+                for raw_line in f:
+                    line = raw_line.split("#", 1)[0].strip()
                     if not line:
                         continue
-                    parts = line.split(None, 1)
-                    if len(parts) == 2:
-                        settings[parts[0].lower()] = parts[1].strip().lower()
+                    match = re.match(r"^([^\s=]+)(?:\s*=\s*|\s+)(.+)$", line)
+                    if not match:
+                        continue
+                    key = match.group(1).lower()
+                    val = match.group(2).strip()
+                    if key == "match":
+                        # Conditional Match blocks apply only to matching contexts.
+                        break
+                    if key == "include":
+                        for pattern in val.split():
+                            inc_pat = (
+                                pattern
+                                if os.path.isabs(pattern)
+                                else os.path.join(base_dir, pattern)
+                            )
+                            for inc_path in sorted(glob.glob(inc_pat)):
+                                if os.path.isfile(inc_path):
+                                    sub = cls._parse_sshd_config(inc_path, _seen=seen)
+                                    for sk, sv in sub.items():
+                                        settings.setdefault(sk, sv)
+                        continue
+                    settings.setdefault(key, val.lower())
         except OSError:
             pass
         return settings
@@ -1407,10 +1435,6 @@ class RemoteAccessAudit:
                 result["SSH Service"] = (
                     "Enabled, Moderate Risk (Listening on port 22)"
                 )
-        elif shutil.which("systemctl"):
-            st = (self._run(["systemctl", "is-active", "ssh"]) or self._run(["systemctl", "is-active", "sshd"]) or "").strip()
-            if st in ("inactive", "failed", "dead"):
-                result["SSH Service"] = "Disabled"
 
         # 2. Remote Desktop (XRDP / VNC)
         vnc_ports = [p for p in range(5900, 5910) if p in tcp_map]
@@ -1459,11 +1483,13 @@ class RemoteAccessAudit:
             nfs_verdict = "Enabled, Moderate Risk (NFS active)"
             try:
                 with open("/etc/exports", encoding="utf-8", errors="replace") as f:
-                    exports_txt = f.read()
-                if "no_root_squash" in exports_txt:
-                    nfs_verdict = (
-                        "Enabled, High Risk (no_root_squash configured)"
-                    )
+                    for raw_line in f:
+                        active = raw_line.split("#", 1)[0].strip()
+                        if active and "no_root_squash" in active.lower():
+                            nfs_verdict = (
+                                "Enabled, High Risk (no_root_squash configured)"
+                            )
+                            break
             except OSError:
                 pass
             result["NFS Server"] = nfs_verdict
