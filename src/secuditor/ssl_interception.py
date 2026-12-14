@@ -152,7 +152,7 @@ class SSLInterceptionAudit:
         chosen = None
         if "=" in text:
             parts = {}
-            for seg in text.split(";"):
+            for seg in re.split(r"[;\s]+", text):
                 seg = seg.strip()
                 if not seg:
                     continue
@@ -162,7 +162,7 @@ class SSLInterceptionAudit:
             if parts:
                 chosen = parts.get("https") or parts.get("http")
         if chosen is None and "=" not in text:
-            chosen = text.split(";")[0].strip()
+            chosen = re.split(r"[;\s]+", text)[0].strip()
         if not chosen:
             return None
         if "://" not in chosen:
@@ -409,35 +409,38 @@ class SSLInterceptionAudit:
                         self._fetch_peer_cert(target_host, target_port, raw_ctx)
                     )
 
-            try:
-                der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
-            except (OSError, TimeoutError) as direct_err:
-                configured_proxy, has_pac = self._get_configured_https_proxy()
-                if configured_proxy:
-                    active_proxy = configured_proxy
-                    try:
-                        der, tls_version, peer_ip = _stage1_fetch(
-                            proxy_arg=active_proxy
-                        )
-                    except self._ProxyAuthRequiredError as auth_err:
-                        return {
-                            "host": target_host,
-                            "error": str(auth_err),
-                            "ssl_interception_detected": False,
-                            "interception_legit": False,
-                            "interception_reason": str(auth_err),
-                            "verdict": "Unknown",
-                        }
-                elif has_pac:
+            configured_proxy, has_pac = self._get_configured_https_proxy()
+            if configured_proxy:
+                active_proxy = configured_proxy
+                try:
+                    der, tls_version, peer_ip = _stage1_fetch(
+                        proxy_arg=active_proxy
+                    )
+                except self._ProxyAuthRequiredError as auth_err:
                     return {
                         "host": target_host,
-                        "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                        "error": str(auth_err),
                         "ssl_interception_detected": False,
                         "interception_legit": False,
-                        "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                        "interception_reason": str(auth_err),
                         "verdict": "Unknown",
                     }
-                else:
+                except (OSError, TimeoutError):
+                    active_proxy = None
+                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+            else:
+                try:
+                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+                except (OSError, TimeoutError) as direct_err:
+                    if has_pac:
+                        return {
+                            "host": target_host,
+                            "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                            "ssl_interception_detected": False,
+                            "interception_legit": False,
+                            "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                            "verdict": "Unknown",
+                        }
                     raise
 
             fingerprint_stage1 = hashlib.sha256(der).hexdigest() if der else None

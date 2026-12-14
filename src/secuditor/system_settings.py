@@ -75,6 +75,7 @@ class SystemSettingsAudit:
             "Core": "Home",
             "CoreN": "Home N",
             "CoreSingleLanguage": "Home Single Language",
+            "CoreCountrySpecific": "Home China",
             "Professional": "Pro",
             "ProfessionalN": "Pro N",
             "ProfessionalWorkstation": "Pro for Workstations",
@@ -378,10 +379,19 @@ class SystemSettingsAudit:
 
         hw_details = self._hardware_details()
 
+        machine_raw = platform.machine() or ""
+        machine_up = machine_raw.upper()
+        if "ARM64" in machine_up or "AARCH64" in machine_up:
+            arch_label = "ARM64"
+        elif "64" in machine_up or platform.architecture()[0] == "64bit":
+            arch_label = "x64"
+        else:
+            arch_label = "x86"
+
         resources = {
-            "Machine": platform.machine() or None,
+            "Machine": machine_raw or None,
             "Processor": platform.processor() or None,
-            "Architecture": platform.architecture()[0],
+            "Architecture": arch_label,
             "Physical CPU Cores": psutil.cpu_count(logical=False),
             "Logical CPU Threads": psutil.cpu_count(logical=True),
             "CPU Frequency (MHz)": (

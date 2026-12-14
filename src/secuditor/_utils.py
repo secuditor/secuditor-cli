@@ -33,6 +33,8 @@ _WINDOWS_BUILTIN_COMMANDS = {
     "ping.exe",
     "powershell",
     "powershell.exe",
+    "route",
+    "route.exe",
     "sc",
     "sc.exe",
     "schtasks",
@@ -40,8 +42,11 @@ _WINDOWS_BUILTIN_COMMANDS = {
     "secedit",
     "secedit.exe",
     "shell32.dll",
+    "version.dll",
     "w32tm",
     "w32tm.exe",
+    "wevtutil",
+    "wevtutil.exe",
     "winhttp.dll",
     "wintrust.dll",
     "wlanapi.dll",
@@ -372,6 +377,25 @@ def ds_get_dc_name(domain_name: str | None = None) -> str | None:
     return None
 
 
+def is_admin() -> bool:
+    """Return True when the current process runs with administrative/root privileges."""
+    if _IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            shell32 = ctypes.WinDLL(_system_exe("shell32.dll"))
+            shell32.IsUserAnAdmin.argtypes = []
+            shell32.IsUserAnAdmin.restype = wintypes.BOOL
+            return bool(shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    try:
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+    except Exception:
+        return False
+
+
 def is_shadow_admin_profile() -> bool:
     """
     Read-only detection of Windows 11 26H Administrator Protection / isolated elevated profile.
@@ -385,10 +409,7 @@ def is_shadow_admin_profile() -> bool:
         import ctypes
         from ctypes import wintypes
 
-        shell32 = ctypes.WinDLL(_system_exe("shell32.dll"))
-        shell32.IsUserAnAdmin.argtypes = []
-        shell32.IsUserAnAdmin.restype = wintypes.BOOL
-        if not bool(shell32.IsUserAnAdmin()):
+        if not is_admin():
             return False
 
         # Signal 1: Windows 11 26H Administrator Protection policy
@@ -695,11 +716,14 @@ def verify_authenticode_native(file_path: str) -> dict[str, Any]:
             if code_u32 == 0x80096010:
                 return "HashMismatch"
             if code_u32 in (
+                0x800B0004,  # TRUST_E_SUBJECT_NOT_TRUSTED
                 0x800B0109,
                 0x800B010A,
+                0x800B010B,  # TRUST_E_EXPLICIT_DISTRUST
                 0x800B010C,
                 0x800B0111,
                 0x800B0101,
+                0x80092026,  # CRYPT_E_SECURITY_SETTINGS
             ):
                 return "NotTrusted"
             return "Unknown"

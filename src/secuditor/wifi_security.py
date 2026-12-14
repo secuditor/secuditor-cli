@@ -98,8 +98,16 @@ class WifiSecurityAudit:
         6: "WPA2-Personal",
         8: "WPA3-Personal (SAE)",
         9: "WPA3-Personal (FT-SAE)",
+        11: "WPA3-Enterprise (Suite-B)",
         12: "WPA3-Enterprise (192-bit)",
+        13: "WPA3-Enterprise (FT-SHA384)",
+        14: "WPA2/WPA3-Enterprise (FILS-SHA256)",
+        15: "WPA3-Enterprise (FILS-SHA384)",
+        16: "WPA2/WPA3-Enterprise (FT-FILS-SHA256)",
+        17: "WPA3-Enterprise (FT-FILS-SHA384)",
         18: "Enhanced Open (OWE)",
+        19: "WPA2/WPA3-Personal (FT-PSK-SHA384)",
+        20: "WPA2/WPA3-Personal (PSK-SHA384)",
         24: "WPA3-Personal (SAE-EXT)",
     }
 
@@ -202,6 +210,7 @@ class WifiSecurityAudit:
         cls, ie_bytes: bytes, capability_info: int
     ) -> tuple[str, str, str]:
         """Parse 802.11 Information Elements (RSN IE 48 & WPA IE 221) for per-BSSID security."""
+        has_rsn_ie = False
         rsn_akms: list[str] = []
         rsn_ciphers: list[str] = []
         pmf_state = ""
@@ -222,6 +231,7 @@ class WifiSecurityAudit:
 
             # IE 48: RSN (WPA2 / WPA3 / OWE)
             if ie_id == 48 and len(body) >= 8:
+                has_rsn_ie = True
                 try:
                     off = 6
                     pw_count = struct.unpack_from("<H", body, off)[0]
@@ -309,6 +319,10 @@ class WifiSecurityAudit:
                 auth = rsn_akms[0]
             cipher = "/".join(rsn_ciphers) if rsn_ciphers else "AES-CCMP"
             return auth, cipher, pmf_state
+
+        if has_rsn_ie:
+            cipher = "/".join(rsn_ciphers) if rsn_ciphers else "AES-CCMP"
+            return "WPA2/WPA3 (RSN)", cipher, pmf_state
 
         if wpa1_akms:
             auth = wpa1_akms[0]
@@ -750,6 +764,12 @@ class WifiSecurityAudit:
                                 auth, cipher, pmf = self._parse_bss_security_from_ies(
                                     ie_bytes, int(bss.usCapabilityInformation)
                                 )
+                                if auth == "WPA2/WPA3 (RSN)" and ssid in avail_map:
+                                    av_auth, av_cipher, _ = avail_map[ssid]
+                                    if av_auth and av_auth not in ("Open", "WEP", "Unknown"):
+                                        auth = av_auth
+                                    if av_cipher and av_cipher not in ("None", "WEP", "Unknown"):
+                                        cipher = av_cipher
                             elif ssid in avail_map:
                                 auth, cipher, _ = avail_map[ssid]
                                 pmf = ""
@@ -1295,9 +1315,22 @@ class WifiSecurityAudit:
                 lines.append("")
 
             conns = report.get("current_connections", [])
+            has_connected_iface = any(
+                str(i.get("state") or "").lower() == "connected"
+                for i in (report.get("interfaces") or [])
+            )
             lines.append("Active Wi-Fi Connection:")
             if not conns:
-                lines.append("  Not currently connected to a Wi-Fi network.")
+                if report.get("location_blocked") and has_connected_iface:
+                    lines.append(
+                        "  Connected (details restricted by OS Location privacy / elevated profile isolation)."
+                    )
+                    if report.get("platform") == "Windows":
+                        lines.append(
+                            "  Enable Location Services (Settings -> Privacy & security -> Location) to view SSID/BSSID."
+                        )
+                else:
+                    lines.append("  Not currently connected to a Wi-Fi network.")
             else:
                 for c in conns:
                     lines.append(f"  SSID:       {c['ssid']}")

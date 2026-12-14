@@ -2197,5 +2197,325 @@ class TestSection1RegressionFixes(unittest.TestCase):
         self.assertTrue(TrafficFlowAudit._is_noise_ip_or_port("FE80::1", 50000, 443))
 
 
+class TestV250LiteParityUpdates(unittest.TestCase):
+    def test_v250_hosts_file_firewall_weak_rules_and_endpoint_fixes(self):
+        import tempfile
+        from secuditor.endpoint_security import SecuritySettingsAudit
+        from secuditor.network_settings import NetworkSettingsAudit
+
+        # 1. Hosts file tampering audit
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hosts_file = os.path.join(tmpdir, "hosts")
+            with open(hosts_file, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "127.0.0.1 localhost\n"
+                    "127.0.0.1 windowsupdate.com\n"
+                    "10.10.10.5 intranet.corp\n"
+                    "0.0.0.0 tracker.example\n"
+                )
+            net_audit = NetworkSettingsAudit()
+            net_audit.system = "Linux"
+            real_isfile = os.path.isfile
+            real_getsize = os.path.getsize
+            real_open = builtins.open
+
+            with (
+                patch("os.path.isfile", side_effect=lambda p: True if p == "/etc/hosts" else real_isfile(p)),
+                patch("os.path.getsize", side_effect=lambda p: real_getsize(hosts_file) if p == "/etc/hosts" else real_getsize(p)),
+                patch("builtins.open", side_effect=lambda p, *a, **kw: real_open(hosts_file, *a, **kw) if p == "/etc/hosts" else real_open(p, *a, **kw)),
+            ):
+                findings = net_audit._inspect_hosts_file()
+
+        self.assertTrue(any("[!] Suspicious redirect: 127.0.0.1 -> windowsupdate.com" in f for f in findings))
+        self.assertTrue(any("Custom redirect: 10.10.10.5 -> intranet.corp" in f for f in findings))
+        self.assertTrue(any("Loopback/sinkhole entries: 1" in f for f in findings))
+
+        # 2. Windows Firewall weak rules parser
+        rules = [
+            ("R1", "v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Public|Name=AnyAny|"),
+            ("R2", "v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Private|App=C:\\Windows\\System32\\powershell.exe|Name=PSAllow|"),
+            ("R3", "v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Public|Protocol=6|LPort=3389|Name=PubRDP|"),
+            ("R4", "v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Public|Security=AuthEnc|Name=IPsecSafe|"),
+        ]
+        fw_findings = SecuritySettingsAudit._parse_firewall_rule_findings(rules, {"Domain", "Private", "Public"})
+        cats = {c for c, _ in fw_findings}
+        self.assertEqual(cats, {"Any-Any Rule", "LOLBin Inbound", "Public Risky Port"})
+
+        # 3. BitLocker shell code 0 stays Unknown (allows fallback), USB AutoRun 0 -> Enabled, HVCI unsupported VM
+        end_audit = SecuritySettingsAudit()
+        end_audit.system = "Windows"
+        ps_payload = {
+            "defender": {"AMServiceEnabled": True, "AntivirusEnabled": True, "RealTimeProtectionEnabled": True},
+            "av": [],
+            "fw": [],
+            "dep": 3,
+            "dg_running": [],
+            "dg_available": [0],
+            "exec_policy": "RemoteSigned",
+            "bitlocker": {"source": "shell", "values": [0]},
+            "sb_wmi": True,
+        }
+        with (
+            patch.object(end_audit, "_windows_ps_bundle", return_value=ps_payload),
+            patch.object(end_audit, "_windows_firewall_managed_by", return_value={"managed": False, "product_name": None}),
+            patch.object(end_audit, "_windows_firewall_state", return_value="On"),
+            patch.object(end_audit, "_windows_firewall_weak_rules", return_value=[]),
+            patch.object(end_audit, "_windows_auto_screen_lock", return_value="Default (Sleep lock enabled)"),
+            patch.object(end_audit, "_windows_macro_policy", return_value=["N/A (Office Not Installed)"]),
+            patch.object(end_audit, "_windows_defender_asr", return_value="Not Configured"),
+            patch.object(end_audit, "_windows_defender_exclusions", return_value="None (0 exclusions configured)"),
+            patch.object(end_audit, "_windows_uac", return_value="Prompt for consent"),
+            patch.object(end_audit, "_windows_powershell_hardening", return_value="Default"),
+            patch.object(end_audit, "_windows_application_control", return_value="Not Configured"),
+            patch.object(end_audit, "_windows_anonymous_access", return_value="Restricted"),
+            patch.object(end_audit, "_windows_efs_scan", return_value="No encrypted files"),
+            patch.object(end_audit, "_windows_bitlocker_manage_bde", return_value="N/A (Feature Not Installed)"),
+            patch.object(end_audit, "_windows_system_restore", return_value="N/A (Windows Server)"),
+            patch("secuditor.endpoint_security.is_windows_server", return_value=True),
+            patch(
+                "secuditor.endpoint_security.read_registry_value",
+                side_effect=lambda _r, _p, name: 0 if name == "NoDriveTypeAutoRun" else None,
+            ),
+        ):
+            checks = end_audit._windows_audit()
+
+        self.assertEqual(checks["Core Isolation"], "N/A (Unsupported Hardware/VM)")
+        self.assertEqual(checks["BitLocker Drive Encryption"], "N/A (Feature Not Installed)")
+        self.assertEqual(checks["USB AutoRun"], "Enabled")
+
+    def test_v250_summary_report_winrm_and_shared_folders(self):
+        from secuditor.remote_access import RemoteAccessAudit
+        from secuditor.shared_folders import SharedFoldersAudit
+        from secuditor.summary_report import build_summary_report
+
+        # 1. Summary report fixes
+        summary = build_summary_report({
+            "endpoint_security": {
+                "platform": "Windows",
+                "checks": {
+                    "Host-based Firewall": "Windows Firewall (On (Weak Rules))",
+                    "UAC Elevation": "Access Denied",
+                },
+            },
+            "remote_access": {
+                "platform": "Windows",
+                "checks": {
+                    "Bluetooth": "Not Detected",
+                    "FTP Service": "Running, No Active Listener",
+                },
+            },
+            "shared_folders": {
+                "count": 2,
+                "exposed_count": 0,
+                "shares": [
+                    {"name": "C$", "admin_share": True, "everyone_accessible": False, "permissions": ["BUILTIN\\Administrators: Full Control"]},
+                    {"name": "TeamShare", "admin_share": False, "everyone_accessible": False, "permissions": ["(Access denied)"]},
+                ],
+            },
+        })
+        by_el = {r["element"]: r for r in summary["rows"]}
+        self.assertEqual(by_el["Host-based Firewall"]["status"], "Exposed")
+        self.assertEqual(by_el["Host-based Firewall"]["result"], "Fail")
+        self.assertEqual(by_el["Host-based Firewall"]["reference"], "Windows Firewall")
+        self.assertEqual(by_el["Elevation Prompt"]["result"], "N/A")
+        self.assertEqual(by_el["Bluetooth Component"]["result"], "N/A")
+        self.assertEqual(by_el["FTP Service"]["result"], "Pass")
+        self.assertEqual(by_el["Shared Folders"]["result"], "N/A")
+
+        # Bluetooth Moderate Risk -> Fail
+        bt_sum = build_summary_report({
+            "remote_access": {
+                "platform": "Windows",
+                "checks": {"Bluetooth": "Enabled, Moderate Risk (Nearby Sharing = Everyone)"},
+            },
+        })
+        self.assertEqual(bt_sum["rows"][0]["result"], "Fail")
+
+        # 2. WinRM non-admin verdict parity
+        svc = {"status": "Enabled", "running": True}
+        unk_l = {"http": False, "https": False, "unknown": True}
+        with patch("secuditor.remote_access.is_windows_server", return_value=False):
+            self.assertIn("Moderate Risk", RemoteAccessAudit._winrm_verdict(svc, unk_l, [5985], "Medium", encrypted=True))
+            self.assertIn("High Risk", RemoteAccessAudit._winrm_verdict(svc, unk_l, [5986], "Critical", encrypted=True))
+
+        # 3. SharedFolders filters non-disk Type=1 (Print Queue)
+        sf = SharedFoldersAudit()
+        sf.system = "Windows"
+        with (
+            patch.object(sf, "_windows_shares_netapi", return_value=[
+                {"Name": "PrinterShare", "Path": "", "Description": "Printer", "Type": 1},
+                {"Name": "C$", "Path": "C:\\", "Description": "Default", "Type": 0x80000000},
+            ]),
+            patch.object(sf, "_windows_dacl_permissions", return_value=(["Administrators: Full Control"], False)),
+        ):
+            res = sf.get_shared_folders()
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["custom_count"], 0)
+        self.assertEqual(res["shares"][0]["name"], "C$")
+
+    def test_v250_ssl_proxy_sensitive_paths_and_gateway(self):
+        import tempfile
+        from secuditor.gateway_discovery import GatewayDiscoveryAudit
+        from secuditor.sensitive_paths import SensitivePathsAudit
+        from secuditor.ssl_interception import SSLInterceptionAudit
+        from secuditor.suspicious_proxy import SuspiciousProxyAudit
+
+        # 1. Space-separated WinHTTP proxy parsing
+        self.assertEqual(
+            SSLInterceptionAudit._parse_proxy_host_port("http=p1.local:8080 https=p2.local:8443"),
+            ("p2.local", 8443),
+        )
+
+        # 2. WinINet PAC-only GPO sets policy_enforced=True & aggregates multiple hives
+        prx = SuspiciousProxyAudit()
+        prx.system = "Windows"
+        reg_vals = {
+            ("HKCU", "ProxyEnable"): 1,
+            ("HKCU", "ProxyServer"): "127.0.0.1:8080",
+            ("HKLM", "ProxyEnable"): 1,
+            ("HKLM", "ProxyServer"): "10.0.0.5:3128",
+        }
+
+        def fake_reg(hive, subkey, name):
+            if "Policies" in subkey and name == "AutoConfigURL":
+                return "http://corp.local/proxy.pac"
+            if "Policies" in subkey:
+                return 0 if name == "ProxyEnable" else None
+            return reg_vals.get((hive, name))
+
+        with patch("secuditor.suspicious_proxy.read_registry_value", side_effect=fake_reg):
+            wininet = prx._collect_wininet()
+        self.assertTrue(wininet["policy_enforced"])
+        self.assertIn("127.0.0.1:8080", wininet["raw_manual"])
+        self.assertIn("10.0.0.5:3128", wininet["raw_manual"])
+
+        # 3. Content-first _is_public_only_pem catches PRIVATE KEY inside cacert.pem
+        self.assertNotIn("cacert.pem", SensitivePathsAudit._KNOWN_BENIGN_FILES)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            evil_ca = os.path.join(tmpdir, "cacert.pem")
+            with open(evil_ca, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n")
+            self.assertFalse(SensitivePathsAudit._is_public_only_pem(evil_ca))
+            good_ca = os.path.join(tmpdir, "cert.pem")
+            with open(good_ca, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n")
+            self.assertTrue(SensitivePathsAudit._is_public_only_pem(good_ca))
+
+        # 4. Gateway expanded VPN keywords & multi-interface NAT fallback
+        gw = GatewayDiscoveryAudit()
+        gw.system = "Windows"
+        with (
+            patch("psutil.net_if_stats", return_value={"Cisco AnyConnect": types.SimpleNamespace(isup=True)}),
+            patch("psutil.net_if_addrs", return_value={}),
+        ):
+            self.assertIn("Cisco AnyConnect", gw.detect_vpn())
+        with patch(
+            "psutil.net_if_addrs",
+            return_value={"eth0": [types.SimpleNamespace(family=socket.AF_INET, address="192.168.1.50")]},
+        ):
+            self.assertEqual(gw.detect_nat(None, "93.184.216.34"), "Detected")
+            self.assertEqual(gw.detect_nat(None, "192.168.1.50"), "Not Detected")
+
+    def test_v250_suspicious_processes_behavioral_upgrades(self):
+        import base64
+        from secuditor.suspicious_processes import SuspiciousProcessesAudit
+
+        self.assertTrue(SuspiciousProcessesAudit._is_unc_path(r"\\evil.local\share\payload.exe"))
+        self.assertTrue(SuspiciousProcessesAudit._is_unc_path(r"\\?\UNC\evil.local\share\payload.exe"))
+        self.assertFalse(SuspiciousProcessesAudit._is_unc_path(r"\\?\C:\Windows\System32\cmd.exe"))
+
+        self.assertEqual(SuspiciousProcessesAudit._extract_exec_name(r"cmd /c C:\foo\bar.exe"), "cmd")
+        self.assertIn("powerpnt.exe", SuspiciousProcessesAudit._WINDOWS_SUSPICIOUS_PARENTS["powershell.exe"])
+        self.assertIn("w3wp.exe", SuspiciousProcessesAudit._WINDOWS_SUSPICIOUS_PARENTS["powershell.exe"])
+        self.assertIn("wmiprvse.exe", SuspiciousProcessesAudit._WINDOWS_SUSPICIOUS_PARENTS["powershell.exe"])
+
+        compiled = SuspiciousProcessesAudit._compile_cmd_patterns(SuspiciousProcessesAudit._WINDOWS_CMD_PATTERNS)
+        encoded = base64.b64encode("iex (New-Object Net.WebClient)".encode("utf-16le")).decode("ascii")
+        dec_hits, esc_obf = SuspiciousProcessesAudit._inspect_cmdline_obfuscation(
+            f"powershell.exe -enc {encoded}", True, compiled
+        )
+        self.assertIn("iex", dec_hits)
+        self.assertFalse(esc_obf)
+
+        _, esc_obf2 = SuspiciousProcessesAudit._inspect_cmdline_obfuscation(
+            "cmd.exe /c p^o^w^e^r^s^h^e^l^l -nop -w hidden", True, compiled
+        )
+        self.assertTrue(esc_obf2)
+
+        if os.name == "nt":
+            cmd_path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+            if os.path.isfile(cmd_path):
+                names = SuspiciousProcessesAudit._get_pe_original_names(cmd_path, {})
+                self.assertIn("cmd.exe", names)
+
+    def test_v250_wifi_rsn_fallback_and_traffic_flow_updates(self):
+        import struct
+        from secuditor.traffic_flow import TrafficFlowAudit, _EtwNetworkCapture
+        from secuditor.wifi_security import WifiSecurityAudit
+
+        # 1. RSN IE with unrecognized AKM suite (99) falls back to WPA2/WPA3 (RSN), NOT WEP
+        rsn_body = (
+            struct.pack("<H", 1)
+            + b"\x00\x0f\xac\x04"  # group cipher AES-CCMP
+            + struct.pack("<H", 1) + b"\x00\x0f\xac\x04"  # pairwise AES-CCMP
+            + struct.pack("<H", 1) + b"\x00\x0f\xac\x63"  # unknown AKM 99
+            + struct.pack("<H", 0x0080)  # PMF capable
+        )
+        ie_bytes = bytes([48, len(rsn_body)]) + rsn_body
+        auth, cipher, pmf = WifiSecurityAudit._parse_bss_security_from_ies(ie_bytes, 0x0010)
+        self.assertEqual(auth, "WPA2/WPA3 (RSN)")
+        self.assertEqual(cipher, "AES-CCMP")
+        self.assertEqual(pmf, "PMF Capable")
+
+        # Suite-B AKM (11) recognized
+        self.assertEqual(WifiSecurityAudit._RSN_AKM_SUITES[11], "WPA3-Enterprise (Suite-B)")
+
+        # Connected-but-location-blocked UX
+        rendered = WifiSecurityAudit.format_report({
+            "platform": "Windows",
+            "status": "ok",
+            "view": "current",
+            "location_blocked": True,
+            "interfaces": [{"description": "Intel Wi-Fi", "state": "Connected"}],
+            "current_connections": [],
+        })
+        self.assertIn("Connected (details restricted", rendered)
+        self.assertNotIn("Not currently connected", rendered)
+
+        # 2. TrafficFlow helpers, ETW COPY/seqnum, and polling None raddr guard
+        self.assertEqual(TrafficFlowAudit._format_bytes(2048), "2.0KB")
+        self.assertEqual(TrafficFlowAudit._service_label("TCP", 55555, 443), "TCP (HTTPS)")
+
+        payload = struct.pack(
+            "<II4s4sHHI",
+            1234, 512, socket.inet_aton("93.184.216.34"), socket.inet_aton("192.168.1.10"),
+            443, 55555, 987654321,
+        )
+        parsed = _EtwNetworkCapture.parse_user_data(18, payload)
+        self.assertEqual(parsed["event_id"], 18)
+        self.assertEqual(parsed["ip_ver"], "IPv4")
+        self.assertEqual(parsed["action"], "COPY")
+        self.assertEqual(parsed["seqnum"], 987654321)
+
+        # Polling with raddr=None on non-LISTEN TCP socket must not raise TypeError
+        tf = TrafficFlowAudit(interval=0.01)
+        tf.system = "Linux"
+        fake_conn = types.SimpleNamespace(
+            type=socket.SOCK_STREAM,
+            laddr=types.SimpleNamespace(ip="192.168.1.10", port=50000),
+            raddr=None,
+            status="SYN_SENT",
+            pid=42,
+        )
+        with (
+            patch.object(tf, "_get_default_interface_and_ip", return_value=("eth0", "192.168.1.10")),
+            patch("psutil.net_connections", return_value=[fake_conn]),
+            patch.object(tf, "_get_process_meta", return_value=("curl", "/usr/bin/curl")),
+        ):
+            rep = tf.audit(duration=0.02)
+        self.assertEqual(rep["flow_count"], 1)
+        self.assertEqual(rep["flows"][0]["direction"], "LOCAL")
+
+
 if __name__ == "__main__":
     unittest.main()

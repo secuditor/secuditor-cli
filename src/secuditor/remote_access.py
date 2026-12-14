@@ -15,6 +15,7 @@ import psutil
 from ._utils import (
     _system_exe,
     find_powershell,
+    is_admin,
     is_domain_controller,
     is_windows_server,
     read_registry_value,
@@ -46,12 +47,7 @@ class RemoteAccessAudit:
 
     @staticmethod
     def _windows_is_admin():
-        try:
-            import ctypes
-
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except (ImportError, AttributeError, OSError):
-            return False
+        return is_admin()
 
     @staticmethod
     def _windows_os_build():
@@ -255,8 +251,10 @@ class RemoteAccessAudit:
                     return "Enabled, High Risk (HTTP listener on 5985)"
                 if is_windows_server():
                     return "Enabled, Moderate Risk (Server default HTTP 5985, encrypted)"
-                return "Enabled, High Risk (HTTP listener on 5985)"
+                return "Enabled, Moderate Risk (HTTP listener on 5985, encrypted)"
             if 5986 in ports:
+                if risk in ("High", "Critical"):
+                    return "Enabled, High Risk (HTTPS listener on 5986)"
                 return "Enabled, Moderate Risk (HTTPS listener on 5986)"
             return "Unknown"
 

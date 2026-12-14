@@ -7,7 +7,7 @@ import platform
 import socket
 import sys
 
-from ._utils import is_domain_controller
+from ._utils import is_domain_controller, is_windows_server
 
 __all__ = ["build_summary_report", "format_summary_report", "MITRE_MAP"]
 
@@ -88,6 +88,10 @@ def _eval_remote_value(element: str, raw_val: str | None, reference: str = "Remo
     if "moderate risk" in low or "default" in low:
         return _row(element, "Default", reference, "Pass")
     if low.startswith("running"):
+        if "no active listener" in low:
+            return _row(element, "Default", reference, "Pass")
+        if "unknown port" in low:
+            return _row(element, "Unknown", reference, "N/A")
         return _row(element, "Running", reference, "Fail")
     return _row(element, "Enabled", reference, "Pass")
 
@@ -209,11 +213,14 @@ def build_summary_report(
     if end_checks and "Host-based Firewall" in end_checks:
         fw_raw = str(end_checks.get("Host-based Firewall") or "Unknown")
         fw_prod, fw_st = _extract_product_and_state(fw_raw)
+        fw_prod_clean = fw_raw.split("(", 1)[0].strip() if "(" in fw_raw else fw_prod
         fw_low = fw_raw.lower()
-        if fw_st.lower() in ("on", "enabled", "active") or "on" == fw_low:
+        if "weak rules" in fw_low:
+            rows.append(_row("Host-based Firewall", "Exposed", fw_prod_clean or "Host Firewall", "Fail"))
+        elif fw_st.lower() in ("on", "enabled", "active") or "on" == fw_low:
             rows.append(_row("Host-based Firewall", "Operates", fw_prod or "Host Firewall", "Pass"))
         elif "partially" in fw_low:
-            rows.append(_row("Host-based Firewall", "Partial", fw_prod or "Host Firewall", "Fail"))
+            rows.append(_row("Host-based Firewall", "Partial", fw_prod_clean or "Host Firewall", "Fail"))
         elif fw_st.lower() in ("off", "disabled", "inactive") or fw_low in (
             "off",
             "disabled",
@@ -222,7 +229,7 @@ def build_summary_report(
         ):
             rows.append(_row("Host-based Firewall", "Inactive", fw_prod or "Host Firewall", "Fail"))
         else:
-            rows.append(_row("Host-based Firewall", "Unknown", fw_prod or "Host Firewall", "N/A"))
+            rows.append(_row("Host-based Firewall", "Unknown", fw_prod_clean or "Host Firewall", "N/A"))
 
     # 3. Network Gateway
     if dgm and "error" not in dgm:
@@ -256,12 +263,16 @@ def build_summary_report(
         if is_win and "UAC Elevation" in end_checks:
             uac = str(end_checks.get("UAC Elevation") or "Unknown")
             uac_l = uac.lower()
-            if uac_l in ("disabled", "not found") or "without prompting" in uac_l:
+            if (
+                uac_l == "disabled"
+                or "without prompting" in uac_l
+                or uac_l.startswith("invalid")
+            ):
                 rows.append(_row("Elevation Prompt", "Inactive", "UAC Protection", "Fail"))
-            elif uac_l == "unknown":
-                rows.append(_row("Elevation Prompt", "Unknown", "UAC Protection", "N/A"))
-            else:
+            elif "prompt for consent" in uac_l or "prompt for credentials" in uac_l:
                 rows.append(_row("Elevation Prompt", "Enforced", "UAC Protection", "Pass"))
+            else:
+                rows.append(_row("Elevation Prompt", "Unknown", "UAC Protection", "N/A"))
         elif is_mac and "Gatekeeper" in end_checks:
             gk = str(end_checks.get("Gatekeeper") or "Unknown").lower()
             if gk == "enabled":
@@ -328,6 +339,8 @@ def build_summary_report(
                 sr = str(end_checks.get(key) or "Unknown").lower()
                 if sr.startswith(("enabled", "available", "configured")):
                     rows.append(_row("System Restore", "Operates", ref_name, "Pass"))
+                elif key == "System Restore" and is_win and is_windows_server():
+                    rows.append(_row("System Restore", "N/A", "Windows Server", "N/A"))
                 elif sr.startswith(("disabled", "not detected")):
                     rows.append(_row("System Restore", "Inactive", ref_name, "Fail"))
                 else:
@@ -432,8 +445,11 @@ def build_summary_report(
             else:
                 rows.append(_row("Password Policy", "Minimal", aff_label, "Fail"))
         elif isinstance(min_len, int) and min_len >= 8:
-            status_lbl = "Strong" if (comp_enabled and lockout_active) else "Moderate"
-            rows.append(_row("Password Policy", status_lbl, aff_label, "Pass"))
+            if is_win and comp is None and not (lockout_active or hello_active):
+                rows.append(_row("Password Policy", "Unknown", aff_label, "N/A"))
+            else:
+                status_lbl = "Strong" if (comp_enabled and lockout_active) else "Moderate"
+                rows.append(_row("Password Policy", status_lbl, aff_label, "Pass"))
         elif comp_enabled:
             status_lbl = "Strong" if lockout_active else "Moderate"
             rows.append(_row("Password Policy", status_lbl, aff_label, "Pass"))
@@ -441,6 +457,16 @@ def build_summary_report(
             rows.append(_row("Password Policy", "Unknown", aff_label, "N/A"))
 
     # 13. Remote Access rows
+    def _eval_bluetooth_value(raw_val: str | None) -> dict:
+        if not raw_val:
+            return _row("Bluetooth Component", "Unknown", "Remote Access", "N/A")
+        low = str(raw_val).strip().lower()
+        if low == "not detected":
+            return _row("Bluetooth Component", "N/A", "No Radio", "N/A")
+        if "moderate risk" in low:
+            return _row("Bluetooth Component", "Exposed", "Remote Access", "Fail")
+        return _eval_remote_value("Bluetooth Component", raw_val)
+
     if rem_checks:
         if is_win:
             win_rem_map = (
@@ -456,7 +482,10 @@ def build_summary_report(
             )
             for label, key in win_rem_map:
                 if key in rem_checks:
-                    rows.append(_eval_remote_value(label, rem_checks.get(key)))
+                    if key == "Bluetooth":
+                        rows.append(_eval_bluetooth_value(rem_checks.get(key)))
+                    else:
+                        rows.append(_eval_remote_value(label, rem_checks.get(key)))
         elif is_mac:
             mac_rem_map = (
                 ("Bluetooth Component", "Bluetooth"),
@@ -468,7 +497,10 @@ def build_summary_report(
             )
             for label, key in mac_rem_map:
                 if key in rem_checks:
-                    rows.append(_eval_remote_value(label, rem_checks.get(key)))
+                    if key == "Bluetooth":
+                        rows.append(_eval_bluetooth_value(rem_checks.get(key)))
+                    else:
+                        rows.append(_eval_remote_value(label, rem_checks.get(key)))
         else:
             lin_rem_map = (
                 ("Bluetooth Component", "Bluetooth"),
@@ -482,18 +514,43 @@ def build_summary_report(
             )
             for label, key in lin_rem_map:
                 if key in rem_checks:
-                    rows.append(_eval_remote_value(label, rem_checks.get(key)))
+                    if key == "Bluetooth":
+                        rows.append(_eval_bluetooth_value(rem_checks.get(key)))
+                    else:
+                        rows.append(_eval_remote_value(label, rem_checks.get(key)))
 
     # 14. Shared Folders (-smb)
     if smb and "error" not in smb:
         exposed_cnt = int(smb.get("exposed_count") or 0)
         total_cnt = int(smb.get("count") or 0)
+        shares_list = smb.get("shares") if isinstance(smb.get("shares"), list) else None
+        if shares_list is not None:
+            custom_list = [s for s in shares_list if isinstance(s, dict) and not s.get("admin_share")]
+            custom_cnt = len(custom_list)
+            unverified_cnt = sum(
+                1
+                for s in custom_list
+                if not s.get("permissions")
+                or all(
+                    str(p).strip().startswith("(") and str(p).strip().endswith(")")
+                    for p in (s.get("permissions") or [])
+                )
+            )
+        else:
+            custom_cnt = smb.get("custom_count")
+            unverified_cnt = int(smb.get("unverified_count") or 0)
+
         if exposed_cnt > 0:
             rows.append(_row("Shared Folders", "Exposed", f"{exposed_cnt} Exposed Share(s)", "Fail"))
         elif total_cnt == 0:
             rows.append(_row("Shared Folders", "None", "File Sharing", "Pass"))
+        elif unverified_cnt > 0:
+            rows.append(_row("Shared Folders", "Unknown", f"{unverified_cnt} Unverified Share(s)", "N/A"))
+        elif custom_cnt == 0:
+            rows.append(_row("Shared Folders", "Default", "Admin Shares Only", "Pass"))
         else:
-            rows.append(_row("Shared Folders", "Hardened", f"{total_cnt} Restricted Share(s)", "Pass"))
+            cnt_display = custom_cnt if isinstance(custom_cnt, int) else total_cnt
+            rows.append(_row("Shared Folders", "Hardened", f"{cnt_display} Restricted Share(s)", "Pass"))
 
     # 15. Sensitive Paths (-pth)
     if pth and "error" not in pth:

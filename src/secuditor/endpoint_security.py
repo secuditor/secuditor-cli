@@ -93,6 +93,8 @@ class SecuritySettingsAudit:
         """Read-only BitLocker status fallback via manage-bde.exe (works on Windows Server & Server Core)."""
         bde_exe = _system_exe("manage-bde.exe")
         if not bde_exe or not os.path.isfile(bde_exe):
+            if is_windows_server():
+                return "N/A (Feature Not Installed)"
             return None
         bde_out = self._run([bde_exe, "-status"])
         if not bde_out:
@@ -164,10 +166,11 @@ class SecuritySettingsAudit:
             + "$dep = $null; "
             "try { $dep = (Get-CimInstance Win32_OperatingSystem "
             "-ErrorAction SilentlyContinue).DataExecutionPrevention_SupportPolicy } catch {}; "
-            "$dg_run = $null; "
+            "$dg_run = $null; $dg_avail = $null; "
             "try { $dg = Get-CimInstance -Namespace 'root\\Microsoft\\Windows\\DeviceGuard' "
             "-ClassName Win32_DeviceGuard -ErrorAction Stop; "
-            "if ($null -ne $dg) { $dg_run = @($dg.SecurityServicesRunning) } } catch {}; "
+            "if ($null -ne $dg) { $dg_run = @($dg.SecurityServicesRunning); "
+            "$dg_avail = @($dg.AvailableSecurityProperties) } } catch {}; "
             "$ep = $null; "
             "try { $ep = [string](Get-ExecutionPolicy -ErrorAction SilentlyContinue) } catch {}; "
             "$bl = $null; "
@@ -182,7 +185,7 @@ class SecuritySettingsAudit:
             "-ClassName MS_SecureBoot -ErrorAction SilentlyContinue).SecureBootEnabled } catch {}; "
             "[PSCustomObject]@{ "
             "defender = $def; av = $av; fw = $fw; dep = $dep; dg_running = $dg_run; "
-            "exec_policy = $ep; bitlocker = $bl; sb_wmi = $sb_wmi "
+            "dg_available = $dg_avail; exec_policy = $ep; bitlocker = $bl; sb_wmi = $sb_wmi "
             "} | ConvertTo-Json -Depth 4 -Compress"
         )
         data = run_powershell(script, timeout=self.timeout, parse_json=True)
@@ -272,6 +275,457 @@ class SecuritySettingsAudit:
             if any(profiles.values()):
                 return "Partially"
             return "Off"
+        except Exception:
+            return "Unknown"
+
+    _FW_HIGH_RISK_PUBLIC_PORTS = frozenset({
+        21, 22, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986,
+    })
+    _FW_RISKY_LOLBINS = frozenset({
+        "powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe",
+        "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe",
+        "certutil.exe", "nc.exe", "ncat.exe",
+    })
+
+    @classmethod
+    def _parse_firewall_rule_findings(cls, rule_entries, enabled_profiles):
+        """Evaluate raw Windows Firewall registry rule strings for high-confidence inbound exposures."""
+        findings = []
+        seen = set()
+
+        for val_name, raw_val in rule_entries:
+            if not isinstance(raw_val, str) or "|" not in raw_val:
+                continue
+            fields = {}
+            for part in raw_val.split("|"):
+                if "=" in part:
+                    fk, fv = part.split("=", 1)
+                    fields.setdefault(fk, []).append(fv)
+
+            if (fields.get("Action") or [""])[0].strip().lower() != "allow":
+                continue
+            if (fields.get("Active") or ["true"])[0].strip().lower() != "true":
+                continue
+            if (fields.get("Dir") or [""])[0].strip().lower() != "in":
+                continue
+
+            sec = (fields.get("Security") or fields.get("Auth") or [""])[0].strip().lower()
+            if sec in ("authenticate", "authenc", "authdynenc", "authnoencap"):
+                continue
+
+            raw_profs = fields.get("Profile") or []
+            if not raw_profs:
+                rule_profs = {"Domain", "Private", "Public"}
+            else:
+                rule_profs = set()
+                for rp in raw_profs:
+                    rpl = rp.strip().lower()
+                    if rpl == "domain":
+                        rule_profs.add("Domain")
+                    elif rpl == "private":
+                        rule_profs.add("Private")
+                    elif rpl == "public":
+                        rule_profs.add("Public")
+            active_profs = rule_profs & enabled_profiles
+            if not active_profs:
+                continue
+
+            ra_vals = []
+            for ra_key in ("RA4", "RA6", "RA42", "RA62"):
+                ra_vals.extend(x.strip() for x in (fields.get(ra_key) or []) if x.strip())
+            any_remote = (not ra_vals) or any(
+                x.lower() in (
+                    "*", "any", "0.0.0.0/0", "0.0.0.0/0.0.0.0",
+                    "0.0.0.0-255.255.255.255", "::/0", "internet",
+                )
+                for x in ra_vals
+            )
+            if not any_remote:
+                continue
+
+            proto = [x.strip() for x in (fields.get("Protocol") or []) if x.strip()]
+            lport = []
+            for fk, fvals in fields.items():
+                if fk == "LPort" or fk.startswith("LPort2_"):
+                    lport.extend(x.strip() for x in fvals if x.strip())
+            app = (fields.get("App") or [""])[0].strip()
+            svc = (fields.get("Svc") or [""])[0].strip()
+            pkg = (fields.get("AppPkgId") or [""])[0].strip()
+
+            any_proto = (not proto) or any(x.lower() in ("*", "any") for x in proto)
+            any_lport = (not lport) or any(x.lower() in ("*", "any") for x in lport)
+            any_app = (not app) and (not svc) and (not pkg)
+
+            rule_name = (fields.get("Name") or [val_name])[0].strip() or val_name
+            if rule_name.startswith("@") and val_name and not val_name.startswith("{"):
+                rule_name = val_name
+            prof_str = ", ".join(p for p in ("Domain", "Private", "Public") if p in active_profs)
+
+            finding = None
+            if any_app:
+                if any_proto and any_lport:
+                    finding = ("Any-Any Rule", f"{rule_name} [All Protocols/Ports | {prof_str}]")
+                elif any_lport and any(x in ("6", "17") for x in proto):
+                    p_lbl = "/".join("TCP" if x == "6" else "UDP" for x in proto if x in ("6", "17"))
+                    finding = ("Any-Port Rule", f"{rule_name} [{p_lbl} All Ports | {prof_str}]")
+                elif lport:
+                    wide_range = None
+                    for lp in lport:
+                        if "-" in lp:
+                            a, b = lp.split("-", 1)
+                            if a.isdigit() and b.isdigit() and (int(b) - int(a) >= 1000):
+                                wide_range = lp
+                                break
+                    if wide_range:
+                        finding = ("Wide Port Range", f"{rule_name} [Ports {wide_range} | {prof_str}]")
+
+            if finding is None and app:
+                base = app.lower().rsplit("\\", 1)[-1]
+                if base in cls._FW_RISKY_LOLBINS:
+                    port_desc = ",".join(lport[:4]) if lport else "Any Port"
+                    finding = ("LOLBin Inbound", f"{rule_name} [{base} ({port_desc}) | {prof_str}]")
+
+            if finding is None and "Public" in active_profs and lport:
+                matched_ports = set()
+                for lp in lport:
+                    if lp.isdigit():
+                        pnum = int(lp)
+                        if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                            matched_ports.add(pnum)
+                    elif "-" in lp:
+                        a, b = lp.split("-", 1)
+                        if a.isdigit() and b.isdigit():
+                            lo, hi = int(a), int(b)
+                            for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                if lo <= rp <= hi:
+                                    matched_ports.add(rp)
+                if matched_ports:
+                    ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
+                    finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
+
+            if finding is not None and finding not in seen:
+                seen.add(finding)
+                findings.append(finding)
+
+        return findings
+
+    def _windows_firewall_weak_rules(self):
+        """Read-only registry audit for Windows Firewall inbound exposures."""
+        try:
+            svc_out = (self._run(["sc.exe", "query", "mpssvc"]) or "").upper()
+            if "STOPPED" in svc_out or "STOP_PENDING" in svc_out:
+                return []
+
+            import winreg
+
+            gpo_base = r"SOFTWARE\Policies\Microsoft\WindowsFirewall"
+            loc_base = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+            profile_keys = {
+                "Domain": "DomainProfile",
+                "Private": "StandardProfile",
+                "Public": "PublicProfile",
+            }
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            enabled_profiles = set()
+            findings = []
+
+            for prof_name, subkey in profile_keys.items():
+                enabled = None
+                default_in = None
+                for base_path in (gpo_base, loc_base):
+                    key_path = f"{base_path}\\{subkey}"
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, access) as key:
+                            if enabled is None:
+                                try:
+                                    v, _ = winreg.QueryValueEx(key, "EnableFirewall")
+                                    enabled = bool(int(v))
+                                except (FileNotFoundError, TypeError, ValueError):
+                                    pass
+                            if default_in is None:
+                                try:
+                                    v, _ = winreg.QueryValueEx(key, "DefaultInboundAction")
+                                    default_in = int(v)
+                                except (FileNotFoundError, TypeError, ValueError):
+                                    pass
+                    except OSError:
+                        continue
+
+                is_on = True if enabled is None else enabled
+                if is_on:
+                    enabled_profiles.add(prof_name)
+                    if default_in == 0:
+                        findings.append(
+                            ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
+                        )
+
+            if not enabled_profiles:
+                return []
+
+            rule_entries = []
+            for rules_path in (f"{gpo_base}\\FirewallRules", f"{loc_base}\\FirewallRules"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rules_path, 0, access) as rk:
+                        idx = 0
+                        while True:
+                            try:
+                                vname, vval, _ = winreg.EnumValue(rk, idx)
+                                idx += 1
+                                if isinstance(vval, str):
+                                    rule_entries.append((vname, vval))
+                            except OSError:
+                                break
+                except OSError:
+                    continue
+
+            findings.extend(self._parse_firewall_rule_findings(rule_entries, enabled_profiles))
+            return findings
+        except Exception:
+            return []
+
+    @staticmethod
+    def _windows_defender_exclusions():
+        """Read-only registry summary of broad/high-risk Windows Defender exclusions."""
+        try:
+            import winreg
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            excl_paths = set()
+            excl_exts = set()
+            excl_procs = set()
+            perm_denied = False
+            readable_any = False
+
+            for root_base in (
+                r"SOFTWARE\Microsoft\Windows Defender\Exclusions",
+                r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+            ):
+                for sub_name, bucket in (
+                    ("Paths", excl_paths),
+                    ("Extensions", excl_exts),
+                    ("Processes", excl_procs),
+                ):
+                    try:
+                        with winreg.OpenKey(
+                            winreg.HKEY_LOCAL_MACHINE,
+                            f"{root_base}\\{sub_name}",
+                            0,
+                            access,
+                        ) as k:
+                            readable_any = True
+                            idx = 0
+                            while True:
+                                try:
+                                    vname, _, _ = winreg.EnumValue(k, idx)
+                                    idx += 1
+                                    if isinstance(vname, str) and vname.strip():
+                                        bucket.add(vname.strip())
+                                except OSError:
+                                    break
+                    except PermissionError:
+                        perm_denied = True
+                    except (FileNotFoundError, OSError):
+                        continue
+
+            if perm_denied and not readable_any:
+                return "Admin Required (Exclusions restricted to Administrators)"
+
+            broad_path_exact = {
+                "*", "c:", "c:\\", "d:", "d:\\", "e:", "e:\\",
+                "c:\\users", "c:\\programdata", "c:\\windows", "c:\\temp",
+                "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%systemdrive%",
+            }
+            broad_path_markers = ("\\appdata", "\\temp", "\\downloads", "\\desktop", "\\users\\public")
+            risky_exts = {
+                "exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "jse", "msi", "scr", "hta", "com", "pif", "jar", "sys",
+            }
+            risky_procs = {
+                "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+                "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+            }
+
+            risky_hits = []
+            for p in sorted(excl_paths):
+                p_low = p.lower().rstrip("\\")
+                if (
+                    p.lower() in broad_path_exact
+                    or p_low in broad_path_exact
+                    or (len(p_low) == 2 and p_low[1] == ":")
+                    or any(m in p_low for m in broad_path_markers)
+                ):
+                    risky_hits.append(p)
+            for e in sorted(excl_exts):
+                e_clean = e.lower().lstrip("*.")
+                if e_clean in risky_exts:
+                    risky_hits.append(f".{e_clean}")
+            for pr in sorted(excl_procs):
+                pr_base = os.path.basename(pr).lower()
+                if pr_base in risky_procs:
+                    risky_hits.append(pr_base)
+
+            total_excl = len(excl_paths) + len(excl_exts) + len(excl_procs)
+            denied_note = "; local exclusions access denied" if perm_denied else ""
+            if risky_hits:
+                sample = ", ".join(risky_hits[:3])
+                more = f" +{len(risky_hits) - 3} more" if len(risky_hits) > 3 else ""
+                return f"High Risk ({total_excl} total; risky: {sample}{more}{denied_note})"
+            if total_excl > 0:
+                return (
+                    f"Configured ({total_excl} total: {len(excl_paths)} paths, "
+                    f"{len(excl_exts)} ext, {len(excl_procs)} proc{denied_note})"
+                )
+            if perm_denied:
+                return "Admin Required (Exclusions restricted to Administrators)"
+            return "None (0 exclusions configured)"
+        except Exception:
+            return "Unknown"
+
+    @staticmethod
+    def _windows_powershell_hardening():
+        """Read-only check for PSv2 downgrade risk and PowerShell audit logging policies."""
+        try:
+            ver_str = read_registry_value(
+                "HKLM",
+                r"SOFTWARE\Microsoft\PowerShell\1\PowerShellEngine",
+                "PowerShellVersion",
+            )
+            psv2_engine = str(ver_str or "").strip().startswith("2.")
+
+            inst_val = read_registry_value(
+                "HKLM",
+                r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v2.0.50727",
+                "Install",
+            )
+            try:
+                net2_present = inst_val is not None and int(inst_val) == 1
+            except (TypeError, ValueError):
+                net2_present = False
+            if not net2_present:
+                sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+                net2_present = any(
+                    os.path.isfile(os.path.join(sys_root, "Microsoft.NET", arch, "v2.0.50727", "mscorlib.dll"))
+                    for arch in ("Framework64", "Framework")
+                )
+
+            psv2_installed = psv2_engine and net2_present
+
+            def _pol_on(subkey, val_name):
+                v = read_registry_value("HKLM", subkey, val_name)
+                try:
+                    return v is not None and int(v) == 1
+                except (TypeError, ValueError):
+                    return False
+
+            sbl_on = _pol_on(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging",
+                "EnableScriptBlockLogging",
+            )
+            mod_on = _pol_on(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging",
+                "EnableModuleLogging",
+            )
+            tr_on = _pol_on(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription",
+                "EnableTranscripting",
+            )
+
+            ps_details = (
+                f"PSv2: {'Installed' if psv2_installed else 'Absent'}, "
+                f"ScriptBlock: {'On' if sbl_on else 'Off'}, "
+                f"Module: {'On' if mod_on else 'Off'}, "
+                f"Transcript: {'On' if tr_on else 'Off'}"
+            )
+            if psv2_installed:
+                return f"Downgrade Risk ({ps_details})"
+            if sbl_on or mod_on or tr_on:
+                return f"Hardened ({ps_details})"
+            return f"Default ({ps_details})"
+        except Exception:
+            return "Unknown"
+
+    @staticmethod
+    def _windows_application_control():
+        """Read-only WDAC (Code Integrity) and AppLocker policy check."""
+        try:
+            import winreg
+
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            ci_root = os.path.join(sys_root, "System32", "CodeIntegrity")
+            si_policy = os.path.isfile(os.path.join(ci_root, "SiPolicy.p7b"))
+            active_cip_dir = os.path.join(ci_root, "CiPolicies", "Active")
+            cip_count = 0
+            if os.path.isdir(active_cip_dir):
+                try:
+                    cip_count = sum(
+                        1 for fn in os.listdir(active_cip_dir)
+                        if fn.lower().endswith(".cip") and os.path.isfile(os.path.join(active_cip_dir, fn))
+                    )
+                except OSError:
+                    cip_count = 0
+            wdac_active = si_policy or cip_count > 0
+            if si_policy and cip_count > 0:
+                wdac_label = f"Active ({cip_count + 1} policies)"
+            elif cip_count > 0:
+                wdac_label = f"Active ({cip_count} polic{'y' if cip_count == 1 else 'ies'})"
+            elif si_policy:
+                wdac_label = "Active (SiPolicy)"
+            else:
+                wdac_label = "Not Configured"
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            al_enforced = 0
+            al_audit = 0
+            for coll in ("Exe", "Script", "Msi", "Dll", "Appx"):
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        rf"SOFTWARE\Policies\Microsoft\Windows\SrpV2\{coll}",
+                        0,
+                        access,
+                    ) as k:
+                        sub_cnt, _, _ = winreg.QueryInfoKey(k)
+                        if sub_cnt == 0:
+                            continue
+                        try:
+                            mode_val, _ = winreg.QueryValueEx(k, "EnforcementMode")
+                            if int(mode_val) == 0:
+                                al_audit += 1
+                            else:
+                                al_enforced += 1
+                        except FileNotFoundError:
+                            al_enforced += 1
+                        except (ValueError, TypeError):
+                            al_audit += 1
+                except (FileNotFoundError, PermissionError, OSError):
+                    continue
+
+            appid_running = False
+            if al_enforced > 0 or al_audit > 0:
+                try:
+                    appid_running = psutil.win_service_get("AppIDSvc").status().lower() == "running"
+                except Exception:
+                    appid_running = False
+
+            if al_enforced > 0 or al_audit > 0:
+                if not appid_running:
+                    al_label = f"Configured ({al_enforced + al_audit} collections, AppIDSvc stopped)"
+                elif al_enforced > 0 and al_audit > 0:
+                    al_label = f"Enforced ({al_enforced}) / Audit ({al_audit})"
+                elif al_enforced > 0:
+                    al_label = f"Enforced ({al_enforced} collections)"
+                else:
+                    al_label = f"Audit ({al_audit} collections)"
+            else:
+                al_label = "Not Configured"
+
+            ac_details = f"WDAC: {wdac_label}, AppLocker: {al_label}"
+            if wdac_active or (al_enforced > 0 and appid_running):
+                return f"Enforced ({ac_details})"
+            if al_audit > 0 and appid_running:
+                return f"Audit Only ({ac_details})"
+            if al_enforced > 0 or al_audit > 0:
+                return f"Inactive ({ac_details})"
+            return "Not Configured (No active WDAC or AppLocker policy)"
         except Exception:
             return "Unknown"
 
@@ -397,6 +851,8 @@ class SecuritySettingsAudit:
                         "inactivity policy 0s)"
                     )
                 return "Disabled (Inactivity timeout set to 0s)"
+            if is_server_core():
+                return "N/A (Server Core)"
             if lock_on_sleep:
                 if screen_lock:
                     return "Default (Sleep lock + secure screen lock)"
@@ -581,7 +1037,36 @@ class SecuritySettingsAudit:
                 break
 
         if raw_macro is None:
-            return ["Default (System controlled)"]
+            office_installed = False
+            try:
+                import winreg
+
+                access_64 = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+                access_32 = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_32KEY", 0)
+                probe_keys = (
+                    r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration",
+                    r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot",
+                    r"SOFTWARE\Microsoft\Office\15.0\Common\InstallRoot",
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Winword.exe",
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe",
+                )
+                for kp in probe_keys:
+                    for acc in (access_64, access_32):
+                        try:
+                            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, kp, 0, acc):
+                                office_installed = True
+                                break
+                        except OSError:
+                            continue
+                    if office_installed:
+                        break
+            except Exception:
+                office_installed = True
+            return (
+                ["Default (System controlled)"]
+                if office_installed
+                else ["N/A (Office Not Installed)"]
+            )
 
         try:
             macro_val = int(str(raw_macro).strip())
@@ -597,6 +1082,8 @@ class SecuritySettingsAudit:
         return [mapping.get(macro_val, f"Unknown ({raw_macro})")]
 
     def _windows_system_restore(self):
+        if is_windows_server():
+            return "N/A (Windows Server)"
         try:
             import winreg
 
@@ -724,8 +1211,11 @@ class SecuritySettingsAudit:
             "Auto Screen Lock": "Unknown",
             "Office Macro Policy": "Unknown",
             "Defender ASR Rules": "Unknown",
+            "Defender Exclusions": "Unknown",
             "UAC Elevation": "Unknown",
             "PowerShell Scripts": "Unknown",
+            "PowerShell Hardening": "Unknown",
+            "Application Control": "Unknown",
             "Anonymous Access": "Unknown",
             "Core Isolation": "Unknown",
             "Data Execution Prevention": "Unknown",
@@ -793,9 +1283,21 @@ class SecuritySettingsAudit:
                 else "Windows Firewall"
             )
             fw_state = self._windows_firewall_state()
-            result["Host-based Firewall"] = (
-                f"{controller} ({fw_state})" if fw_state != "Unknown" else "Unknown"
-            )
+            if fw_state != "Unknown":
+                weak_rules = (
+                    self._windows_firewall_weak_rules()
+                    if controller == "Windows Firewall" and fw_state in ("On", "Partially")
+                    else []
+                )
+                if weak_rules:
+                    result["Host-based Firewall"] = f"{controller} ({fw_state} (Weak Rules))"
+                    result["Host-based Firewall Weak Rules"] = [
+                        f"{cat}: {det}" for cat, det in weak_rules
+                    ]
+                else:
+                    result["Host-based Firewall"] = f"{controller} ({fw_state})"
+            else:
+                result["Host-based Firewall"] = "Unknown"
 
         # 4. Auto Screen Lock
         result["Auto Screen Lock"] = self._windows_auto_screen_lock()
@@ -803,8 +1305,9 @@ class SecuritySettingsAudit:
         # 5. Office Macro Policy
         result["Office Macro Policy"] = self._windows_macro_policy()
 
-        # 6. Defender ASR Rules
+        # 6. Defender ASR Rules & Defender Exclusions
         result["Defender ASR Rules"] = self._windows_defender_asr()
+        result["Defender Exclusions"] = self._windows_defender_exclusions()
 
         # 7. UAC Elevation
         result["UAC Elevation"] = self._windows_uac()
@@ -823,12 +1326,22 @@ class SecuritySettingsAudit:
         dg_running = ps_data.get("dg_running")
         if isinstance(dg_running, int):
             dg_running = [dg_running]
+        dg_avail = ps_data.get("dg_available")
+        if isinstance(dg_avail, int):
+            dg_avail = [dg_avail]
         if isinstance(dg_running, list):
             services = {
                 int(x) for x in dg_running if str(x).strip().isdigit()
             }
+            avail_props = (
+                {int(x) for x in dg_avail if str(x).strip().isdigit()}
+                if isinstance(dg_avail, list)
+                else None
+            )
             if 2 in services:
                 result["Core Isolation"] = "Enabled"
+            elif avail_props is not None and 1 not in avail_props:
+                result["Core Isolation"] = "N/A (Unsupported Hardware/VM)"
             elif reg_hvci == 1:
                 result["Core Isolation"] = "Disabled (Configured, not running)"
             else:
@@ -841,7 +1354,7 @@ class SecuritySettingsAudit:
             else:
                 result["Core Isolation"] = "Unknown"
 
-        # 9. PowerShell Scripts
+        # 9. PowerShell Scripts, PowerShell Hardening & Application Control
         exec_pol = str(ps_data.get("exec_policy") or "").strip()
         valid_policies = {
             "Restricted",
@@ -854,6 +1367,8 @@ class SecuritySettingsAudit:
         result["PowerShell Scripts"] = (
             exec_pol if exec_pol in valid_policies else "Unknown"
         )
+        result["PowerShell Hardening"] = self._windows_powershell_hardening()
+        result["Application Control"] = self._windows_application_control()
 
         # 10. Anonymous Access
         result["Anonymous Access"] = self._windows_anonymous_access()
@@ -897,7 +1412,7 @@ class SecuritySettingsAudit:
                 }
                 if int_vals & {1, 3, 6, 7}:
                     result["BitLocker Drive Encryption"] = "Enabled"
-                elif int_vals:
+                elif int_vals & {2, 4, 5, 8}:
                     result["BitLocker Drive Encryption"] = "Disabled"
         if result["BitLocker Drive Encryption"] == "Unknown":
             bde_state = self._windows_bitlocker_manage_bde()
@@ -944,6 +1459,8 @@ class SecuritySettingsAudit:
         )
         if autorun is None:
             result["USB AutoRun"] = "Default"
+        elif autorun == 0:
+            result["USB AutoRun"] = "Enabled"
         elif autorun == 255:
             result["USB AutoRun"] = "Disabled"
         else:

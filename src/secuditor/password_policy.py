@@ -13,8 +13,10 @@ import tempfile
 
 from ._utils import (
     ds_get_dc_name,
+    is_admin,
     is_domain_controller,
     is_shadow_admin_profile,
+    is_windows_server,
     read_registry_value,
     run_command,
     run_powershell,
@@ -181,6 +183,7 @@ class PasswordPolicyAudit:
 
         # Check whether the host is joined to an AD domain.
         is_domain_joined = False
+        join_domain_name = ""
         join_name_buf = ctypes.c_void_p()
         join_status = ctypes.c_int()
         try:
@@ -188,6 +191,8 @@ class PasswordPolicyAudit:
                 None, ctypes.byref(join_name_buf), ctypes.byref(join_status)
             ) == 0:
                 is_domain_joined = join_status.value == 3
+                if join_name_buf.value:
+                    join_domain_name = ctypes.wstring_at(join_name_buf.value).strip()
         finally:
             if join_name_buf:
                 NetApiBufferFree(join_name_buf)
@@ -195,10 +200,10 @@ class PasswordPolicyAudit:
         on_dc = is_domain_controller()
         target_server = None
         if is_domain_joined:
+            report["scope"] = "domain"
             if on_dc:
                 # On a Domain Controller, local SAM/AD is the domain policy authority.
                 target_server = None
-                report["scope"] = "domain"
             else:
                 target_server = ds_get_dc_name(None)
                 if not target_server:
@@ -209,17 +214,16 @@ class PasswordPolicyAudit:
                     finally:
                         if dc_buf:
                             NetApiBufferFree(dc_buf)
-                if target_server:
-                    report["scope"] = "domain"
-                else:
+                if not target_server:
                     report["limitations"].append(
                         "Domain controller was unreachable; effective domain "
                         "password policy could not be queried via NetAPI."
                     )
 
         populated = False
+        dc_unreachable = is_domain_joined and not on_dc and not target_server
         max_passwd_age = None
-        if not (is_domain_joined and not on_dc and not target_server):
+        if not dc_unreachable:
             modals0_buf = ctypes.c_void_p()
             try:
                 if NetUserModalsGet(
@@ -308,7 +312,17 @@ class PasswordPolicyAudit:
             acct_server = None
             query_allowed = is_local
             if not is_local and is_domain_joined and not is_cloud:
-                if on_dc:
+                same_dc_domain = bool(
+                    on_dc
+                    and (
+                        not join_domain_name
+                        or acct_domain.casefold() in (
+                            join_domain_name.casefold(),
+                            join_domain_name.split(".", 1)[0].casefold(),
+                        )
+                    )
+                )
+                if same_dc_domain:
                     acct_server = None
                     query_allowed = True
                 else:
@@ -370,17 +384,13 @@ class PasswordPolicyAudit:
         except OSError:
             pass
 
-        return populated
+        # On domain-joined member hosts where the DC is unreachable, do NOT fall back to local SAM.
+        return populated or dc_unreachable
 
     @staticmethod
     def _windows_is_admin():
         """Return True if the current process is elevated on Windows."""
-        try:
-            import ctypes
-
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except (ImportError, AttributeError, OSError):
-            return False
+        return is_admin()
 
     @staticmethod
     def _windows_current_user_sid():
@@ -483,6 +493,8 @@ class PasswordPolicyAudit:
 
     def _windows_hello_pin(self):
         """Check Windows Hello (PIN / Biometrics) for the current user without admin rights."""
+        if is_windows_server():
+            return "N/A (Windows Server)"
         user_sid = self._windows_current_user_sid()
         if not user_sid:
             return None
@@ -628,7 +640,9 @@ class PasswordPolicyAudit:
                 )
                 complexity_resolved = True
 
-        if not complexity_resolved:
+        if not complexity_resolved and (
+            report.get("scope") != "domain" or is_domain_controller()
+        ):
             policy_text = None
             if self._windows_is_admin():
                 try:

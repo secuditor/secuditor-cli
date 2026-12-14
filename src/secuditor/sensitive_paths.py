@@ -11,6 +11,8 @@ import stat
 import sys
 import time
 
+from ._utils import _system_exe
+
 __all__ = ["SensitivePaths", "SensitivePathsAudit"]
 
 
@@ -52,13 +54,11 @@ class SensitivePathsAudit:
     _TEMP_DIR_MARKERS = (
         "/appdata/local/temp",
         "/windows/temp",
-        "/temp",
-        "/tmp",
-        "/var/tmp",
     )
     _TEMP_NOISY_EXTS = {".db", ".sqlite", ".sqlite3", ".bak", ".bkp", ".bkf", ".dmp"}
     _MAX_LOW_DB_PER_DIR = 5
     _PUBLIC_CERT_BUNDLE_NAMES = frozenset({
+        "cacert.pem",
         "ca-bundle.pem",
         "cert.pem",
         "roots.pem",
@@ -154,7 +154,6 @@ class SensitivePathsAudit:
         "iconcache.db",
         "ehthumbs.db",
         ".ds_store",
-        "cacert.pem",
     }
 
     _SENSITIVE_PATTERNS = (
@@ -350,7 +349,7 @@ class SensitivePathsAudit:
                 import ctypes
                 from ctypes import wintypes
 
-                k32 = ctypes.windll.kernel32
+                k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
                 get_drive_type = k32.GetDriveTypeW
                 get_drive_type.argtypes = [wintypes.LPCWSTR]
                 get_drive_type.restype = wintypes.UINT
@@ -495,8 +494,8 @@ class SensitivePathsAudit:
                     ("AceSize", wintypes.WORD),
                 ]
 
-            advapi32 = ctypes.windll.advapi32
-            kernel32 = ctypes.windll.kernel32
+            advapi32 = ctypes.WinDLL(_system_exe("advapi32.dll"), use_last_error=True)
+            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
 
             LocalFree = kernel32.LocalFree
             LocalFree.argtypes = [ctypes.c_void_p]
@@ -692,11 +691,9 @@ class SensitivePathsAudit:
     @classmethod
     def _is_public_only_pem(cls, path):
         """Return True for public CA bundles or .pem files with only public certs/keys (no PRIVATE KEY)."""
-        base_l = os.path.basename(path).lower()
-        if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
-            return True
         if cls._is_cloud_placeholder(path):
             return False
+        base_l = os.path.basename(path).lower()
         try:
             file_size = os.path.getsize(path)
             with open(path, "rb") as fp:
@@ -708,6 +705,8 @@ class SensitivePathsAudit:
             sample = (head + b"\n" + tail).upper()
             if b"PRIVATE KEY" in sample:
                 return False
+            if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
+                return True
             if (
                 b"BEGIN CERTIFICATE" in sample
                 or b"BEGIN TRUSTED CERTIFICATE" in sample
@@ -1002,12 +1001,22 @@ class SensitivePathsAudit:
                 for m in self._WEBROOT_MARKERS
             )
 
+        sys_temp_root = (
+            os.path.join(sys_drive, "temp").replace("\\", "/").rstrip("/").lower()
+            if self.system == "Windows"
+            else ""
+        )
+
         def _is_temp_dir(dir_path):
             norm = dir_path.replace("\\", "/").rstrip("/").lower()
-            return any(
-                norm.endswith(m) or (m + "/") in norm
-                for m in self._TEMP_DIR_MARKERS
-            )
+            if any(norm.endswith(m) or (m + "/") in norm for m in self._TEMP_DIR_MARKERS):
+                return True
+            if self.system == "Windows":
+                return bool(
+                    sys_temp_root
+                    and (norm == sys_temp_root or norm.startswith(sys_temp_root + "/"))
+                )
+            return norm in ("/tmp", "/var/tmp") or norm.startswith(("/tmp/", "/var/tmp/"))
 
         def _is_ephemeral_temp_subdir(name_l):
             return name_l.startswith(self._SKIP_TEMP_DIR_PREFIXES) or bool(

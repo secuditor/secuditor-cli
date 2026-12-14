@@ -38,13 +38,13 @@ class _EtwNetworkCapture:
         12: ("TCP", "CONNECT", "OUT", False),
         15: ("TCP", "ACCEPT", "IN", False),
         16: ("TCP", "RECONNECT", "OUT", False),
-        18: ("TCP", "RECV", "IN", False),
+        18: ("TCP", "COPY", "IN", False),
         26: ("TCP", "SEND", "OUT", True),
         27: ("TCP", "RECV", "IN", True),
         28: ("TCP", "CONNECT", "OUT", True),
         31: ("TCP", "ACCEPT", "IN", True),
         32: ("TCP", "RECONNECT", "OUT", True),
-        34: ("TCP", "RECV", "IN", True),
+        34: ("TCP", "COPY", "IN", True),
         42: ("UDP", "SEND", "OUT", False),
         43: ("UDP", "RECV", "IN", False),
         58: ("UDP", "SEND", "OUT", True),
@@ -266,6 +266,7 @@ class _EtwNetworkCapture:
         if meta is None:
             return None
         proto, action, direction, is_ipv6 = meta
+        seqnum = None
         try:
             if is_ipv6:
                 if len(raw) < 44:
@@ -274,6 +275,10 @@ class _EtwNetworkCapture:
                 dport, sport = struct.unpack_from(">HH", raw, 40)
                 r_ip = socket.inet_ntop(socket.AF_INET6, daddr_b)
                 l_ip = socket.inet_ntop(socket.AF_INET6, saddr_b)
+                if proto == "TCP":
+                    seq_off = 52 if action == "SEND" else (60 if action in ("CONNECT", "ACCEPT") else 44)
+                    if len(raw) >= seq_off + 4:
+                        seqnum = int(struct.unpack_from("<I", raw, seq_off)[0])
             else:
                 if len(raw) < 20:
                     return None
@@ -281,10 +286,16 @@ class _EtwNetworkCapture:
                 dport, sport = struct.unpack_from(">HH", raw, 16)
                 r_ip = socket.inet_ntop(socket.AF_INET, daddr_b)
                 l_ip = socket.inet_ntop(socket.AF_INET, saddr_b)
+                if proto == "TCP":
+                    seq_off = 28 if action == "SEND" else (36 if action in ("CONNECT", "ACCEPT") else 20)
+                    if len(raw) >= seq_off + 4:
+                        seqnum = int(struct.unpack_from("<I", raw, seq_off)[0])
         except Exception:
             return None
 
         return {
+            "event_id": int(event_id),
+            "ip_ver": "IPv6" if is_ipv6 else "IPv4",
             "pid": int(pid),
             "proto": proto,
             "action": action,
@@ -294,6 +305,7 @@ class _EtwNetworkCapture:
             "l_port": int(sport),
             "r_ip": r_ip,
             "r_port": int(dport),
+            "seqnum": seqnum,
         }
 
     def __init__(
@@ -452,13 +464,23 @@ class _EtwNetworkCapture:
     def stop(self):
         """Idempotently close the trace consumer and stop the ETW session."""
         with self._lock:
-            if self._stopped and not self._trace_handle and not self._session_handle:
-                return
+            unreg_atexit = self._atexit_registered
+            self._atexit_registered = False
+            already_done = self._stopped and not self._trace_handle and not self._session_handle
             self._stopped = True
             th = self._trace_handle
             sh = self._session_handle
             self._trace_handle = 0
             self._session_handle = 0
+
+        if unreg_atexit:
+            try:
+                atexit.unregister(self.stop)
+            except Exception:
+                pass
+
+        if already_done:
+            return
 
         try:
             st = self._ensure_structs()
@@ -472,19 +494,40 @@ class _EtwNetworkCapture:
                 self._stop_named_session()
         except Exception:
             pass
-        finally:
-            if self._atexit_registered:
-                try:
-                    atexit.unregister(self.stop)
-                except Exception:
-                    pass
-                self._atexit_registered = False
 
 
 class TrafficFlowAudit:
     """Monitor live network traffic flows using Kernel ETW (Windows Admin) or psutil polling."""
 
     NOISE_PORTS = frozenset({5353, 1900, 123, 137, 138, 139})
+
+    _PORT_SERVICES = {
+        20: "FTP-Data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP",
+        53: "DNS", 67: "DHCP", 68: "DHCP", 69: "TFTP", 80: "HTTP",
+        88: "Kerberos", 110: "POP3", 135: "RPC", 143: "IMAP", 161: "SNMP",
+        389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 514: "Syslog",
+        587: "Submission", 636: "LDAPS", 993: "IMAPS", 995: "POP3S",
+        1080: "SOCKS", 1433: "MSSQL", 1521: "Oracle", 1883: "MQTT",
+        2049: "NFS", 3128: "HTTP-Proxy", 3306: "MySQL", 3389: "RDP",
+        5060: "SIP", 5432: "PostgreSQL", 5672: "AMQP", 5900: "VNC",
+        5985: "WinRM", 5986: "WinRM-S", 6379: "Redis", 8080: "HTTP-Alt",
+        8443: "HTTPS-Alt", 9050: "Tor-SOCKS", 9200: "Elasticsearch",
+        27017: "MongoDB",
+    }
+
+    @staticmethod
+    def _format_bytes(num_bytes: int) -> str:
+        val = float(max(0, int(num_bytes or 0)))
+        for unit in ("B", "KB", "MB", "GB"):
+            if val < 1024.0 or unit == "GB":
+                return f"{int(val)}{unit}" if unit == "B" else f"{val:.1f}{unit}"
+            val /= 1024.0
+        return f"{int(num_bytes)}B"
+
+    @classmethod
+    def _service_label(cls, proto: str, l_port: int | None, r_port: int | None) -> str:
+        svc = cls._PORT_SERVICES.get(r_port) or cls._PORT_SERVICES.get(l_port)
+        return f"{proto} ({svc})" if svc else proto
 
     def __init__(self, interval: float = 0.25):
         self.system = platform.system()
@@ -529,19 +572,29 @@ class TrafficFlowAudit:
         except ValueError:
             return None
 
-    @staticmethod
-    def _get_process_name(pid: int | None) -> str:
+    def _get_process_meta(self, pid: int | None) -> tuple[str, str]:
         if pid is None:
-            return "N/A"
-        if pid == 0:
-            return "System"
+            return "N/A", "Unavailable"
+        if pid == 0 or (self.system == "Windows" and pid == 4):
+            return "System", "Kernel / System"
         try:
-            return psutil.Process(pid).name()
+            proc = psutil.Process(pid)
+            name = proc.name() or "N/A"
+            try:
+                exe = proc.exe() or "Unavailable"
+            except (psutil.AccessDenied, OSError):
+                exe = "Access Denied / Unavailable"
+            return name, exe
         except Exception:
-            return "N/A"
+            return "N/A", "Unavailable"
+
+    def _get_process_name(self, pid: int | None) -> str:
+        return self._get_process_meta(pid)[0]
 
     @staticmethod
-    def _fmt_endpoint(ip: str, port: int) -> str:
+    def _fmt_endpoint(ip: str | None, port: int | None) -> str:
+        if not ip:
+            return f"*:{port if port is not None else '*'}"
         if ":" in ip and not ip.startswith("["):
             return f"[{ip}]:{port}"
         return f"{ip}:{port}"
@@ -643,21 +696,30 @@ class TrafficFlowAudit:
         if self.system != "Windows" or not _IS_WINDOWS:
             return False
 
-        seen: set[tuple] = set()
-        proc_cache: dict[int, tuple[str, float]] = {}
+        local_ips: set[str] = set()
+        try:
+            for entries in psutil.net_if_addrs().values():
+                for addr in entries:
+                    if addr.family in (socket.AF_INET, socket.AF_INET6) and addr.address:
+                        local_ips.add(addr.address.split("%", 1)[0].lower())
+        except Exception:
+            pass
 
-        def _cached_proc(pid: int) -> str:
-            if not pid:
-                return "System"
+        seen_records: dict[tuple, dict] = {}
+        proc_cache: dict[int, tuple[str, str, float]] = {}
+
+        def _cached_proc(pid: int) -> tuple[str, str]:
+            if not pid or (self.system == "Windows" and pid == 4):
+                return "System", "Kernel / System"
             now_m = time.monotonic()
             cached = proc_cache.get(pid)
-            if cached and (now_m - cached[1]) < 5.0:
-                return cached[0]
-            name = self._get_process_name(pid)
+            if cached and (now_m - cached[2]) < 5.0:
+                return cached[0], cached[1]
+            name, exe = self._get_process_meta(pid)
             if len(proc_cache) > 2048:
                 proc_cache.clear()
-            proc_cache[pid] = (name, now_m)
-            return name
+            proc_cache[pid] = (name, exe, now_m)
+            return name, exe
 
         def _handle_event(evt: dict):
             if stop_event.is_set():
@@ -671,6 +733,11 @@ class TrafficFlowAudit:
             r_ip = evt["r_ip"]
             r_port = evt["r_port"]
             size = evt["size"]
+
+            # Normalize endpoints so l_ip:l_port is always local and r_ip:r_port is remote.
+            if local_ips and r_ip.lower() in local_ips and l_ip.lower() not in local_ips:
+                l_ip, r_ip = r_ip, l_ip
+                l_port, r_port = r_port, l_port
 
             if self._is_noise_ip_or_port(r_ip, l_port, r_port):
                 return
@@ -687,34 +754,45 @@ class TrafficFlowAudit:
                 except ValueError:
                     disp_dir = direction
 
-            proc_name = _cached_proc(pid)
+            proc_name, proc_path = _cached_proc(pid)
             if not self._matches_filters(
                 proto, disp_dir, proc_name, l_port, r_port,
                 ports_set, directions_set, protocols_set, proc_filter,
             ):
                 return
 
-            key = (pid, proto, disp_dir, l_ip, l_port, r_ip, r_port)
-            if key in seen:
+            # PID-free 4-tuple dedup: prevents duplicate System(PID 0) + real-PID rows from DPC RECV + COPY.
+            key = (proto, disp_dir, l_ip, l_port, r_ip, r_port)
+            existing = seen_records.get(key)
+            if existing is not None:
+                if existing.get("pid") in (None, 0) and pid:
+                    existing["pid"] = pid
+                    existing["process"] = proc_name
+                    existing["process_path"] = proc_path
                 return
-            seen.add(key)
-            if len(seen) > 5000:
-                seen.clear()
+
+            if len(seen_records) > 5000:
+                seen_records.clear()
 
             src = self._fmt_endpoint(l_ip, l_port)
             dst = self._fmt_endpoint(r_ip, r_port)
             if disp_dir == "IN":
                 src, dst = dst, src
-            detail = f"{action}, {size}B" if size > 0 else action
+            disp_action = "RECV" if action == "COPY" else action
+            detail = f"{disp_action}, {self._format_bytes(size)}" if size > 0 else disp_action
             record = {
                 "protocol": proto,
+                "service": self._service_label(proto, l_port, r_port),
+                "ip_ver": evt.get("ip_ver", "IPv6" if ":" in l_ip else "IPv4"),
                 "direction": disp_dir,
                 "pid": pid,
                 "process": proc_name,
+                "process_path": proc_path,
                 "source": src,
                 "destination": dst,
                 "detail": detail,
             }
+            seen_records[key] = record
             flows.append(record)
             if on_flow is not None:
                 on_flow(record)
@@ -733,11 +811,15 @@ class TrafficFlowAudit:
                 if stop_event.is_set():
                     capture.stop()
                     return
-                if duration > 0 and (time.monotonic() - start_t) >= duration:
-                    stop_event.set()
-                    capture.stop()
-                    return
-                proc_done.wait(0.2)
+                wait_s = 0.2
+                if duration > 0:
+                    remaining = duration - (time.monotonic() - start_t)
+                    if remaining <= 0:
+                        stop_event.set()
+                        capture.stop()
+                        return
+                    wait_s = min(0.2, remaining)
+                stop_event.wait(wait_s)
 
         watcher = threading.Thread(
             target=_watcher, daemon=True, name="SecuditorCLI-ETW-Watcher"
@@ -809,7 +891,7 @@ class TrafficFlowAudit:
                     direction = "LISTEN"
                     src = self._fmt_endpoint(l_ip, l_port)
                     dst = "*:*"
-                else:
+                elif r_ip:
                     direction = self._detect_direction(
                         l_ip,
                         r_ip,
@@ -821,6 +903,10 @@ class TrafficFlowAudit:
                     dst = self._fmt_endpoint(r_ip, r_port)
                     if direction == "IN":
                         src, dst = dst, src
+                else:
+                    direction = "LOCAL"
+                    src = self._fmt_endpoint(l_ip, l_port)
+                    dst = "*:*"
 
                 proc_name = self._get_process_name(conn.pid)
                 if not self._matches_filters(
@@ -838,6 +924,8 @@ class TrafficFlowAudit:
 
                 record = {
                     "protocol": proto,
+                    "service": self._service_label(proto, l_port, r_port),
+                    "ip_ver": "IPv6" if ":" in l_ip else "IPv4",
                     "direction": direction,
                     "pid": conn.pid,
                     "process": proc_name,

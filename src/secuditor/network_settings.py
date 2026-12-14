@@ -3,6 +3,7 @@
 """Cross-platform network adapter and configuration discovery."""
 
 import ipaddress
+import os
 import platform
 import re
 import shutil
@@ -279,6 +280,141 @@ class NetworkSettingsAudit:
                             servers.append(value)
 
         return list(dict.fromkeys(servers))
+
+    def _inspect_hosts_file(self):
+        """Read-only audit of OS hosts file for tampering or custom redirects."""
+        if self.system == "Windows":
+            hosts_path = os.path.join(
+                os.environ.get("SystemRoot", r"C:\Windows"),
+                "System32",
+                "drivers",
+                "etc",
+                "hosts",
+            )
+        else:
+            hosts_path = "/etc/hosts"
+
+        if not os.path.isfile(hosts_path):
+            return ["Not Found"]
+
+        max_bytes = 512 * 1024
+        truncated = False
+        try:
+            file_size = os.path.getsize(hosts_path)
+            truncated = file_size > max_bytes
+            with open(hosts_path, encoding="utf-8", errors="replace") as f:
+                raw_text = f.read(max_bytes)
+        except PermissionError:
+            return ["Access Denied"]
+        except OSError:
+            return ["Unavailable"]
+
+        default_local_names = {
+            "localhost",
+            "localhost.localdomain",
+            "ip6-localhost",
+            "ip6-loopback",
+            "broadcasthost",
+        }
+        try:
+            local_host = (socket.gethostname() or "").strip().lower()
+            if local_host:
+                default_local_names.add(local_host)
+        except Exception:
+            pass
+
+        benign_local_names = {
+            "host.docker.internal",
+            "gateway.docker.internal",
+            "kubernetes.docker.internal",
+        }
+        sensitive_domains = (
+            "microsoft.com",
+            "windowsupdate.com",
+            "msftncsi.com",
+            "windowsdefender",
+            "virustotal.com",
+            "kaspersky",
+            "malwarebytes",
+            "crowdstrike",
+            "sentinelone",
+            "bitdefender",
+            "eset.com",
+            "sophos",
+            "symantec",
+            "norton",
+            "mcafee",
+            "avast",
+            "avg.com",
+            "secuditor.com",
+            "github.com",
+            "githubusercontent.com",
+        )
+
+        suspicious = []
+        custom_redirects = []
+        loopback_entries = []
+
+        for raw_line in raw_text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            ip_tok = parts[0].strip()
+            try:
+                ip_obj = ipaddress.ip_address(ip_tok.split("%", 1)[0])
+            except ValueError:
+                continue
+
+            is_loopback = ip_obj.is_loopback or ip_obj.is_unspecified
+            for host in parts[1:]:
+                h_low = host.strip().lower().rstrip(".")
+                if not h_low:
+                    continue
+                if (is_loopback and h_low in default_local_names) or h_low in benign_local_names:
+                    continue
+                h_labels = h_low.split(".")
+                is_sensitive = any(
+                    (sd == h_low or h_low.endswith("." + sd)) if "." in sd else (sd in h_labels)
+                    for sd in sensitive_domains
+                )
+                if is_sensitive:
+                    suspicious.append(f"{ip_tok} -> {host}")
+                elif not is_loopback:
+                    custom_redirects.append(f"{ip_tok} -> {host}")
+                else:
+                    loopback_entries.append(f"{ip_tok} -> {host}")
+
+        if not suspicious and not custom_redirects and not loopback_entries:
+            if truncated:
+                return [
+                    "Clean in first 512 KB (default entries only)",
+                    "(Large hosts file: inspected first 512 KB)",
+                ]
+            return ["Clean (default entries only)"]
+
+        findings = []
+        for entry in suspicious[:10]:
+            findings.append(f"[!] Suspicious redirect: {entry}")
+        if len(suspicious) > 10:
+            findings.append(f"[!] ... and {len(suspicious) - 10} more suspicious redirect(s)")
+
+        for entry in custom_redirects[:10]:
+            findings.append(f"Custom redirect: {entry}")
+        if len(custom_redirects) > 10:
+            findings.append(f"... and {len(custom_redirects) - 10} more custom redirect(s)")
+
+        if loopback_entries:
+            preview = ", ".join(loopback_entries[:3])
+            suffix = f" (e.g. {preview})" if preview else ""
+            findings.append(f"Loopback/sinkhole entries: {len(loopback_entries)}{suffix}")
+
+        if truncated:
+            findings.append("(Large hosts file: inspected first 512 KB)")
+
+        return findings
 
     def _dns_servers_by_adapter(self, ps_dns=None):
         if self.system != "Windows":
@@ -630,6 +766,7 @@ class NetworkSettingsAudit:
 
         return {
             "platform": self.system,
+            "hosts_file": self._inspect_hosts_file(),
             "adapters": adapters,
             "errors": [],
             "notes": [

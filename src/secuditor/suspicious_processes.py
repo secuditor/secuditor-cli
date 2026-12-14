@@ -2,6 +2,7 @@
 
 """Cross-platform behavioral audit for suspicious running processes."""
 
+import base64
 import glob
 import html
 import ipaddress
@@ -18,6 +19,7 @@ import xml.etree.ElementTree as ET
 import psutil
 
 from ._utils import (
+    _system_exe,
     is_server_core,
     run_command_result,
     verify_authenticode_native,
@@ -63,18 +65,107 @@ class SuspiciousProcessesAudit:
     )
 
     _WINDOWS_SUSPICIOUS_PARENTS = {
-        "powershell.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe", "mspub.exe", "visio.exe"),
-        "pwsh.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe", "mspub.exe", "visio.exe"),
-        "cmd.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe", "mspub.exe", "visio.exe"),
-        "rundll32.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "regsvr32.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "mshta.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "wscript.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "cscript.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "certutil.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "bitsadmin.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
-        "curl.exe": ("winword.exe", "excel.exe", "outlook.exe", "acrord32.exe", "onenote.exe"),
+        "powershell.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "mspub.exe", "visio.exe",
+            "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "pwsh.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "mspub.exe", "visio.exe",
+            "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "cmd.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "mspub.exe", "visio.exe",
+            "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "rundll32.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "regsvr32.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "mshta.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "wscript.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "cscript.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "certutil.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "bitsadmin.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
+        "curl.exe": (
+            "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "acrord32.exe",
+            "onenote.exe", "w3wp.exe", "sqlservr.exe", "httpd.exe", "nginx.exe", "wmiprvse.exe",
+        ),
     }
+
+    _MICROSOFT_SIGNERS = frozenset({
+        "microsoft corporation",
+        "microsoft windows",
+        "microsoft windows publisher",
+        "microsoft windows component publisher",
+    })
+    _USER_WRITABLE_PATH_MARKERS = (
+        "\\users\\",
+        "\\temp\\",
+        "\\appdata\\",
+        "\\programdata\\",
+        "\\public\\",
+        "\\perflogs\\",
+    )
+    _BENIGN_PE_RENAMES = frozenset({
+        ("pwsh.exe", "powershell.exe"),
+        ("openconsole.exe", "conhost.exe"),
+        ("pythonw.exe", "python.exe"),
+        ("py.exe", "python.exe"),
+    })
+    _SIDELOAD_TARGET_DLLS = frozenset({
+        "version.dll", "winmm.dll", "dbghelp.dll", "dbgcore.dll",
+        "wtsapi32.dll", "cryptsp.dll", "msimg32.dll", "profapi.dll",
+        "userenv.dll", "netapi32.dll", "dwmapi.dll", "uxtheme.dll",
+        "propsys.dll", "secur32.dll", "urlmon.dll", "winhttp.dll",
+        "wininet.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+        "msvcp140.dll", "dwrite.dll", "dxgi.dll", "d3d11.dll",
+        "cryptbase.dll", "ntmarta.dll", "shcore.dll", "iphlpapi.dll",
+        "wsock32.dll", "edputil.dll", "textshaping.dll",
+    })
+    _KERNEL_MINIMAL_NAMES = frozenset({
+        "system",
+        "system idle process",
+        "registry",
+        "memcompression",
+        "memory compression",
+        "secure system",
+        "vmmem",
+        "vmmemwsl",
+    })
+    _PS_ENCODED_RE = re.compile(
+        r"(?i)(?:^|\s)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|"
+        r"encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)"
+        r"(?:\s+|:)[\"']?([A-Za-z0-9+/=]{20,})[\"']?"
+    )
+    _CARET_SPLIT_RE = re.compile(r"[A-Za-z]\^(?=[A-Za-z])")
+    _BACKTICK_SPLIT_RE = re.compile(r"[A-Za-z]`(?=[A-Za-z])")
+
+    _win_token_apis = None
+    _se_debug_luid = None
+    _win_k32_apis = None
+    _win_ver_apis = None
 
     _POSIX_SUSPICIOUS_PARENTS = {
         "sh": ("nginx", "apache2", "httpd", "php-fpm", "caddy", "postgres", "mysqld", "mariadbd"),
@@ -344,15 +435,77 @@ class SuspiciousProcessesAudit:
         s = cmd_str.strip()
         if not s:
             return ""
-        m = re.match(
-            r'^(?:"([^"]+)"|\'([^\']+)\'|(.+?\.exe)(?=\s|$)|(\S+))',
-            s,
-            re.IGNORECASE,
-        )
-        if not m:
-            return ""
-        token = next((g for g in m.groups() if g), "").strip()
+        if s[0] in ('"', "'"):
+            q = s[0]
+            end_q = s.find(q, 1)
+            token = s[1:end_q].strip() if end_q > 1 else s[1:].strip()
+        else:
+            first_tok = s.split(None, 1)[0]
+            if first_tok.lower().endswith(
+                (".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com")
+            ):
+                token = first_tok
+            else:
+                m = re.match(
+                    r'^((?:[A-Za-z]:\\|\\\\|%[^%]+%\\|\\systemroot\\|system32\\)[^/"\'*?<>|\r\n]+?\.exe)(?=\s|$)',
+                    s,
+                    re.IGNORECASE,
+                )
+                token = m.group(1).strip() if m else first_tok
         return os.path.basename(token).lower() if token else ""
+
+    @staticmethod
+    def _is_unc_path(path) -> bool:
+        """Return True if path points to a network share (UNC/SMB/WebDAV) rather than a local drive."""
+        if not isinstance(path, str) or not path.startswith("\\\\"):
+            return False
+        low = path.lower()
+        if low.startswith("\\\\?\\unc\\"):
+            return True
+        if low.startswith(("\\\\?\\", "\\\\.\\")):
+            return False
+        return True
+
+    @staticmethod
+    def _extract_exec_path(cmd_str: str) -> str:
+        """Extract normalized executable path from a service/command ImagePath string."""
+        if not isinstance(cmd_str, str):
+            return ""
+        s = cmd_str.strip()
+        if not s:
+            return ""
+        if s[0] in ('"', "'"):
+            q = s[0]
+            end_q = s.find(q, 1)
+            token = s[1:end_q].strip() if end_q > 1 else s[1:].strip()
+        else:
+            first_tok = s.split(None, 1)[0]
+            if first_tok.lower().endswith(
+                (".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com")
+            ):
+                token = first_tok
+            else:
+                m = re.match(
+                    r'^((?:[A-Za-z]:\\|\\\\|%[^%]+%\\|\\systemroot\\|system32\\)[^/"\'*?<>|\r\n]+?\.exe)(?=\s|$)',
+                    s,
+                    re.IGNORECASE,
+                )
+                token = m.group(1).strip() if m else first_tok
+        if not token:
+            return ""
+        low = token.lower()
+        win_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        if low.startswith("\\systemroot\\"):
+            token = os.path.join(win_root, token[len("\\systemroot\\"):])
+        elif low.startswith("\\??\\"):
+            token = token[4:]
+        elif low.startswith("system32\\"):
+            token = os.path.join(win_root, token)
+        token = os.path.expandvars(token)
+        try:
+            return os.path.normcase(os.path.normpath(token))
+        except Exception:
+            return os.path.normcase(token)
 
     @staticmethod
     def _levenshtein_distance(a: str, b: str) -> int:
@@ -402,13 +555,13 @@ class SuspiciousProcessesAudit:
         resolved = []
         for p in prefixes:
             pl = p.lower()
-            if pl.startswith("c:\\windows"):
+            if pl == "c:\\windows" or pl.startswith("c:\\windows\\"):
                 p = sysroot + p[len("C:\\Windows"):]
-            elif pl.startswith("c:\\program files (x86)"):
+            elif pl == "c:\\program files (x86)" or pl.startswith("c:\\program files (x86)\\"):
                 p = pf86 + p[len("C:\\Program Files (x86)"):]
-            elif pl.startswith("c:\\program files"):
+            elif pl == "c:\\program files" or pl.startswith("c:\\program files\\"):
                 p = pf + p[len("C:\\Program Files"):]
-            elif pl.startswith("c:\\programdata"):
+            elif pl == "c:\\programdata" or pl.startswith("c:\\programdata\\"):
                 p = prog_data + p[len("C:\\ProgramData"):]
             resolved.append(os.path.normcase(os.path.abspath(p)))
         return resolved
@@ -425,6 +578,8 @@ class SuspiciousProcessesAudit:
         for pref in prefixes:
             if normalized_path == pref:
                 return True
+            if pref.endswith(".exe"):
+                continue
             try:
                 if os.path.commonpath([normalized_path, pref]) == pref:
                     return True
@@ -647,22 +802,24 @@ class SuspiciousProcessesAudit:
                 except OSError:
                     continue
 
-            # Desktop autostart & user systemd services
+            # System & user systemd services + desktop autostart
+            systemd_targets = [("/etc/systemd/system/*.service", "execstart=")]
             if home and home != "~":
-                for pattern, key_prefix in (
+                systemd_targets.extend([
                     (os.path.join(home, ".config/autostart/*.desktop"), "exec="),
                     (os.path.join(home, ".config/systemd/user/*.service"), "execstart="),
-                ):
-                    for fpath in glob.glob(pattern):
-                        try:
-                            with open(fpath, encoding="utf-8", errors="replace") as f:
-                                for line in f:
-                                    if line.strip().lower().startswith(key_prefix):
-                                        exe = self._extract_exec_name(line.split("=", 1)[1])
-                                        if exe:
-                                            persisted.add(exe)
-                        except OSError:
-                            continue
+                ])
+            for pattern, key_prefix in systemd_targets:
+                for fpath in glob.glob(pattern):
+                    try:
+                        with open(fpath, encoding="utf-8", errors="replace") as f:
+                            for line in f:
+                                if line.strip().lower().startswith(key_prefix):
+                                    exe = self._extract_exec_name(line.split("=", 1)[1])
+                                    if exe:
+                                        persisted.add(exe)
+                    except OSError:
+                        continue
 
         elif self.system == "Darwin":
             plist_dirs = [
@@ -696,10 +853,639 @@ class SuspiciousProcessesAudit:
 
         return persisted
 
-    # --- OS-specific file / token / signature helpers ---
+    # --- OS-specific file / token / signature / v2.5.0 behavioral helpers ---
+
+    @classmethod
+    def _get_win_k32_apis(cls):
+        """Return cached System32-pinned kernel32 file/memory APIs."""
+        if cls._win_k32_apis is None:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+            get_attrs = k32.GetFileAttributesW
+            get_attrs.argtypes = [wintypes.LPCWSTR]
+            get_attrs.restype = wintypes.DWORD
+
+            get_drive = k32.GetDriveTypeW
+            get_drive.argtypes = [wintypes.LPCWSTR]
+            get_drive.restype = wintypes.UINT
+
+            cls._win_k32_apis = (k32, get_attrs, get_drive)
+        return cls._win_k32_apis
+
+    @classmethod
+    def _get_win_ver_apis(cls):
+        """Return cached System32-pinned version.dll APIs (pure ctypes, zero pywin32)."""
+        if cls._win_ver_apis is None:
+            import ctypes
+            from ctypes import wintypes
+
+            ver = ctypes.WinDLL(_system_exe("version.dll"), use_last_error=True)
+            get_size = ver.GetFileVersionInfoSizeW
+            get_size.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            get_size.restype = wintypes.DWORD
+
+            get_info = ver.GetFileVersionInfoW
+            get_info.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+            get_info.restype = wintypes.BOOL
+
+            query_val = ver.VerQueryValueW
+            query_val.argtypes = [
+                ctypes.c_void_p,
+                wintypes.LPCWSTR,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(wintypes.UINT),
+            ]
+            query_val.restype = wintypes.BOOL
+
+            cls._win_ver_apis = (get_size, get_info, query_val)
+        return cls._win_ver_apis
+
+    @classmethod
+    def _get_pe_original_names(cls, path: str, cache: dict) -> tuple[str, ...]:
+        """Read PE VersionInfo OriginalFilename/InternalName via pure ctypes version.dll."""
+        key = os.path.normcase(path)
+        if key in cache:
+            return cache[key]
+        names: list[str] = []
+        if os.name == "nt" and path and os.path.isfile(path):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                get_size, get_info, query_val = cls._get_win_ver_apis()
+                dummy = wintypes.DWORD(0)
+                size = int(get_size(path, ctypes.byref(dummy)))
+                if 0 < size <= 4_194_304:
+                    buf = ctypes.create_string_buffer(size)
+                    if get_info(path, 0, size, buf):
+                        lang_pairs = []
+                        val_ptr = ctypes.c_void_p()
+                        val_len = wintypes.UINT(0)
+                        if (
+                            query_val(
+                                buf,
+                                r"\VarFileInfo\Translation",
+                                ctypes.byref(val_ptr),
+                                ctypes.byref(val_len),
+                            )
+                            and val_ptr.value
+                            and val_len.value >= 4
+                        ):
+                            raw_t = ctypes.string_at(val_ptr.value, min(int(val_len.value), 16))
+                            for off in range(0, len(raw_t) - 3, 4):
+                                lang = int.from_bytes(raw_t[off:off + 2], "little")
+                                cp = int.from_bytes(raw_t[off + 2:off + 4], "little")
+                                pair = (lang, cp)
+                                if pair not in lang_pairs:
+                                    lang_pairs.append(pair)
+                        for fallback_pair in ((0x0409, 0x04B0), (0x0409, 0x04E4)):
+                            if fallback_pair not in lang_pairs:
+                                lang_pairs.append(fallback_pair)
+
+                        seen_names = set()
+                        for lang, cp in lang_pairs:
+                            for field in ("OriginalFilename", "InternalName"):
+                                vp = ctypes.c_void_p()
+                                vl = wintypes.UINT(0)
+                                sub = rf"\StringFileInfo\{lang:04X}{cp:04X}\{field}"
+                                if query_val(buf, sub, ctypes.byref(vp), ctypes.byref(vl)) and vp.value and vl.value > 0:
+                                    val = ctypes.wstring_at(vp.value)
+                                    cleaned = os.path.basename(val.strip()).lower()
+                                    if not cleaned:
+                                        continue
+                                    if cleaned.endswith(".exe.mui"):
+                                        cleaned = cleaned[:-4]
+                                    if cleaned.endswith((".dll", ".mui", ".sys")):
+                                        continue
+                                    if not cleaned.endswith(".exe"):
+                                        cleaned += ".exe"
+                                    if cleaned not in seen_names:
+                                        seen_names.add(cleaned)
+                                        names.append(cleaned)
+            except Exception:
+                names = []
+        cache[key] = tuple(names)
+        return cache[key]
+
+    @classmethod
+    def _get_win_token_apis(cls):
+        """Return cached private System32-pinned Win32 token APIs for read-only inspection."""
+        if cls._win_token_apis is None:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+            advapi32 = ctypes.WinDLL(_system_exe("advapi32.dll"), use_last_error=True)
+
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+
+            local_free = kernel32.LocalFree
+            local_free.argtypes = [wintypes.HLOCAL]
+            local_free.restype = wintypes.HLOCAL
+
+            pid_to_session = kernel32.ProcessIdToSessionId
+            pid_to_session.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            pid_to_session.restype = wintypes.BOOL
+
+            open_tok = advapi32.OpenProcessToken
+            open_tok.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            open_tok.restype = wintypes.BOOL
+
+            get_tok_info = advapi32.GetTokenInformation
+            get_tok_info.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            get_tok_info.restype = wintypes.BOOL
+
+            sid_to_str = advapi32.ConvertSidToStringSidW
+            sid_to_str.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+            sid_to_str.restype = wintypes.BOOL
+
+            class _LUID(ctypes.Structure):
+                _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+            lookup_priv = advapi32.LookupPrivilegeValueW
+            lookup_priv.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_LUID)]
+            lookup_priv.restype = wintypes.BOOL
+
+            dbg_luid = _LUID()
+            if lookup_priv(None, "SeDebugPrivilege", ctypes.byref(dbg_luid)):
+                cls._se_debug_luid = (int(dbg_luid.LowPart), int(dbg_luid.HighPart))
+            else:
+                cls._se_debug_luid = None
+
+            cls._win_token_apis = (
+                open_proc,
+                close_handle,
+                local_free,
+                open_tok,
+                get_tok_info,
+                sid_to_str,
+                pid_to_session,
+            )
+        return cls._win_token_apis
+
+    @classmethod
+    def _get_process_session_id(cls, pid: int) -> int | None:
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            _, _, _, _, _, _, pid_to_session = cls._get_win_token_apis()
+            sess = wintypes.DWORD(0)
+            if pid_to_session(int(pid), ctypes.byref(sess)):
+                return int(sess.value)
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _inspect_process_token(cls, pid: int) -> tuple[bool | None, bool]:
+        """Read-only token check returning (is_system_sid_or_None, has_se_debug_enabled)."""
+        if os.name != "nt":
+            return None, False
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        TOKEN_QUERY = 0x0008
+        TOKEN_USER = 1
+        TOKEN_PRIVILEGES = 3
+        SE_PRIVILEGE_ENABLED = 0x00000002
+
+        is_system = None
+        has_se_debug = False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            open_proc, close_handle, local_free, open_tok, get_tok_info, sid_to_str, _ = cls._get_win_token_apis()
+            h_proc = open_proc(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h_proc:
+                return None, False
+            try:
+                h_tok = wintypes.HANDLE()
+                if not open_tok(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+                    return None, False
+                try:
+                    needed = wintypes.DWORD(0)
+                    get_tok_info(h_tok, TOKEN_USER, None, 0, ctypes.byref(needed))
+                    if needed.value > 0:
+                        buf = ctypes.create_string_buffer(needed.value)
+                        if get_tok_info(h_tok, TOKEN_USER, buf, needed.value, ctypes.byref(needed)):
+                            sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+                            if sid_ptr:
+                                str_ptr = wintypes.LPWSTR()
+                                if sid_to_str(sid_ptr, ctypes.byref(str_ptr)) and str_ptr.value:
+                                    try:
+                                        is_system = str_ptr.value == "S-1-5-18"
+                                    finally:
+                                        local_free(str_ptr)
+
+                    if cls._se_debug_luid is not None:
+                        dbg_low, dbg_high = cls._se_debug_luid
+                        needed_p = wintypes.DWORD(0)
+                        get_tok_info(h_tok, TOKEN_PRIVILEGES, None, 0, ctypes.byref(needed_p))
+                        if needed_p.value >= 4:
+                            pbuf = ctypes.create_string_buffer(needed_p.value)
+                            if get_tok_info(h_tok, TOKEN_PRIVILEGES, pbuf, needed_p.value, ctypes.byref(needed_p)):
+                                raw_p = pbuf.raw
+                                count = int.from_bytes(raw_p[0:4], "little", signed=False)
+                                max_items = min(count, (len(raw_p) - 4) // 12)
+                                for idx in range(max_items):
+                                    off = 4 + idx * 12
+                                    low_p = int.from_bytes(raw_p[off:off + 4], "little", signed=False)
+                                    high_p = int.from_bytes(raw_p[off + 4:off + 8], "little", signed=True)
+                                    attrs = int.from_bytes(raw_p[off + 8:off + 12], "little", signed=False)
+                                    if low_p == dbg_low and high_p == dbg_high and (attrs & SE_PRIVILEGE_ENABLED):
+                                        has_se_debug = True
+                                        break
+                finally:
+                    close_handle(h_tok)
+            finally:
+                close_handle(h_proc)
+        except Exception:
+            return None, False
+        return is_system, has_se_debug
+
+    @classmethod
+    def _is_verified_kernel_minimal(cls, proc, pname: str, path: str | None, raw_cmdline: str) -> bool:
+        """Verify built-in Windows kernel minimal/pico processes using 7 layered checks."""
+        if path or raw_cmdline:
+            return False
+        if proc.pid in cls._SPECIAL_SYSTEM_PIDS:
+            return True
+        if proc.info.get("ppid") != 4:
+            return False
+        if pname and pname not in cls._KERNEL_MINIMAL_NAMES:
+            return False
+        sess_id = cls._get_process_session_id(proc.pid)
+        if sess_id is not None and sess_id != 0:
+            return False
+        is_sys, _ = cls._inspect_process_token(proc.pid)
+        if is_sys is False:
+            return False
+        try:
+            for mod in proc.memory_maps():
+                mpath = getattr(mod, "path", None)
+                if isinstance(mpath, str) and mpath.lower().endswith(".dll"):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _preload_windows_service_persistence(self):
+        """Preload Win32 services from registry and Event ID 7045 (24h)."""
+        reg_by_path: dict[str, list[str]] = {}
+        reg_by_name: dict[str, list[str]] = {}
+        recent_by_path: dict[str, list[str]] = {}
+        recent_by_name: dict[str, list[str]] = {}
+
+        try:
+            import winreg
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services",
+                0,
+                access,
+            ) as root_key:
+                i = 0
+                while True:
+                    try:
+                        svc_name = winreg.EnumKey(root_key, i)
+                        i += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root_key, svc_name, 0, access) as sk:
+                            svc_type, _ = winreg.QueryValueEx(sk, "Type")
+                            if not isinstance(svc_type, int) or not (svc_type & 0x30):
+                                continue
+                            img_path, _ = winreg.QueryValueEx(sk, "ImagePath")
+                            if not isinstance(img_path, str) or not img_path.strip():
+                                continue
+                            norm_exe = self._extract_exec_path(img_path)
+                            exe_name = self._extract_exec_name(img_path)
+                            if norm_exe:
+                                reg_by_path.setdefault(norm_exe, []).append(svc_name)
+                            if exe_name and exe_name != "svchost.exe":
+                                reg_by_name.setdefault(exe_name, []).append(svc_name)
+                    except OSError:
+                        continue
+        except (ImportError, OSError):
+            pass
+
+        try:
+            res = run_command_result(
+                [
+                    "wevtutil.exe",
+                    "qe",
+                    "System",
+                    "/q:*[System[(EventID=7045) and TimeCreated[timediff(@SystemTime) <= 86400000]]]",
+                    "/f:xml",
+                    "/rd:true",
+                    "/c:200",
+                ],
+                timeout=min(self.timeout, 10.0),
+            )
+            if res is not None and res[0] == 0 and res[1] and res[1].strip():
+                try:
+                    root_xml = ET.fromstring(f"<Events>{res[1]}</Events>")
+                    for ev in root_xml.findall(".//{*}Event"):
+                        svc_name = ""
+                        img_path = ""
+                        for data_el in ev.findall(".//{*}EventData/{*}Data"):
+                            dname = (data_el.attrib.get("Name") or "").strip()
+                            dval = (data_el.text or "").strip()
+                            if dname == "ServiceName":
+                                svc_name = dval
+                            elif dname == "ImagePath":
+                                img_path = dval
+                        if img_path:
+                            norm_exe = self._extract_exec_path(img_path)
+                            exe_name = self._extract_exec_name(img_path)
+                            label = svc_name or exe_name or "Unknown"
+                            if norm_exe:
+                                recent_by_path.setdefault(norm_exe, []).append(label)
+                            if exe_name and exe_name != "svchost.exe":
+                                recent_by_name.setdefault(exe_name, []).append(label)
+                except ET.ParseError:
+                    pass
+        except Exception:
+            pass
+
+        return reg_by_path, reg_by_name, recent_by_path, recent_by_name
 
     @staticmethod
-    def _windows_file_attrs_and_drive(path: str, drive_cache: dict):
+    def _preload_windows_defender_exclusions():
+        """Read-only preload of Windows Defender Path/Process exclusions."""
+        excluded_paths = set()
+        excluded_procs = set()
+        try:
+            import winreg
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            for reg_path, kind in (
+                (r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths", "path"),
+                (r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes", "proc"),
+                (r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths", "path"),
+                (r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Processes", "proc"),
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, access) as key:
+                        i = 0
+                        while True:
+                            try:
+                                val_name, _, _ = winreg.EnumValue(key, i)
+                                i += 1
+                            except OSError:
+                                break
+                            if not isinstance(val_name, str) or not val_name.strip():
+                                continue
+                            cleaned = os.path.expandvars(val_name.strip())
+                            if kind == "path":
+                                if "*" in cleaned or "?" in cleaned:
+                                    continue
+                                try:
+                                    norm_p = os.path.normcase(os.path.normpath(cleaned))
+                                except Exception:
+                                    continue
+                                parts = [p for p in norm_p.replace("/", "\\").split("\\") if p]
+                                if len(parts) < 3:
+                                    continue
+                                excluded_paths.add(norm_p)
+                            else:
+                                base = os.path.basename(cleaned).lower()
+                                if base and "*" not in base and "?" not in base:
+                                    excluded_procs.add(base)
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+        return excluded_paths, excluded_procs
+
+    @classmethod
+    def _dir_has_sideload_target(cls, proc_path: str | None, dir_cache: dict) -> bool:
+        if not proc_path:
+            return False
+        try:
+            proc_dir = os.path.normcase(os.path.dirname(os.path.abspath(proc_path)))
+        except OSError:
+            return False
+        if not proc_dir:
+            return False
+        if proc_dir in dir_cache:
+            return dir_cache[proc_dir]
+        found = False
+        try:
+            with os.scandir(proc_dir) as entries:
+                for entry in entries:
+                    if entry.name.lower() in cls._SIDELOAD_TARGET_DLLS:
+                        found = True
+                        break
+        except OSError:
+            found = False
+        dir_cache[proc_dir] = found
+        return found
+
+    @classmethod
+    def _find_sideloaded_dlls(cls, proc, proc_path: str, dll_sig_cache: dict) -> list[str]:
+        """Detect unsigned/invalidly-signed System32-named DLLs loaded from a signed process's own folder."""
+        flagged = []
+        try:
+            proc_dir = os.path.normcase(os.path.dirname(os.path.abspath(proc_path)))
+            if not proc_dir:
+                return flagged
+            seen_dlls = set()
+            for mod in proc.memory_maps():
+                mpath = getattr(mod, "path", None)
+                if not mpath:
+                    continue
+                m_base = os.path.basename(mpath).lower()
+                if m_base not in cls._SIDELOAD_TARGET_DLLS:
+                    continue
+                m_norm = os.path.normcase(os.path.abspath(mpath))
+                if m_norm in seen_dlls:
+                    continue
+                seen_dlls.add(m_norm)
+                if os.path.normcase(os.path.dirname(m_norm)) != proc_dir:
+                    continue
+                path_key = os.path.normcase(os.path.realpath(mpath))
+                if path_key in dll_sig_cache:
+                    dll_sig = dll_sig_cache[path_key]
+                else:
+                    try:
+                        sig_info = verify_authenticode_native(mpath)
+                        dll_sig = sig_info.get("status") or "Unknown"
+                    except Exception:
+                        dll_sig = "Unknown"
+                    dll_sig_cache[path_key] = dll_sig
+                if dll_sig in ("NotSigned", "HashMismatch", "NotTrusted"):
+                    flagged.append(m_base)
+        except Exception:
+            pass
+        return flagged
+
+    @classmethod
+    def _inspect_cmdline_obfuscation(cls, raw_cmdline: str, is_shell_or_lolbin: bool, compiled_cmd_patterns):
+        """Decode PowerShell -EncodedCommand payloads and detect cmd/PS escape obfuscation."""
+        decoded_hits = []
+        has_escape_obf = False
+        if not raw_cmdline:
+            return decoded_hits, has_escape_obf
+
+        m = cls._PS_ENCODED_RE.search(raw_cmdline)
+        if m:
+            b64_token = m.group(1)[:8192]
+            pad = (-len(b64_token)) % 4
+            try:
+                raw_bytes = base64.b64decode(b64_token + ("=" * pad), validate=True)
+                candidates = []
+                looks_utf16le = (
+                    len(raw_bytes) >= 2
+                    and len(raw_bytes) % 2 == 0
+                    and raw_bytes[1::2].count(0) >= max(1, len(raw_bytes) // 4)
+                )
+                decode_order = ("utf-16le", "utf-8") if looks_utf16le else ("utf-8", "utf-16le")
+                for enc in decode_order:
+                    if enc == "utf-16le" and (len(raw_bytes) < 2 or len(raw_bytes) % 2 != 0):
+                        continue
+                    try:
+                        cand = raw_bytes.decode(enc, errors="strict")
+                        printable = sum(1 for ch in cand if ch.isprintable() or ch in "\r\n\t")
+                        if cand and (printable / len(cand)) >= 0.85:
+                            candidates.append(cand)
+                            if enc == decode_order[0]:
+                                break
+                    except UnicodeDecodeError:
+                        continue
+                if candidates:
+                    dec_low = candidates[0].lower()
+                    decoded_hits = [
+                        pat for pat, regex in compiled_cmd_patterns if regex.search(dec_low)
+                    ]
+            except Exception:
+                pass
+
+        if is_shell_or_lolbin and len(raw_cmdline) >= 25:
+            if (
+                len(cls._CARET_SPLIT_RE.findall(raw_cmdline)) >= 3
+                or len(cls._BACKTICK_SPLIT_RE.findall(raw_cmdline)) >= 3
+            ):
+                has_escape_obf = True
+
+        return decoded_hits, has_escape_obf
+
+    @classmethod
+    def _check_private_exec_memory(cls, pid: int, system_name: str) -> list[str]:
+        """Read-only scan for private executable memory regions (Windows VirtualQueryEx / Linux /proc/maps)."""
+        if system_name == "Linux":
+            hits = []
+            try:
+                with open(f"/proc/{int(pid)}/maps", encoding="utf-8", errors="replace") as f:
+                    for idx, line in enumerate(f):
+                        if idx >= 4096:
+                            break
+                        parts = line.split()
+                        if len(parts) == 5 and "rwxp" in parts[1]:
+                            hits.append(f"Anonymous RWX region: {parts[0]}")
+                            if len(hits) >= 5:
+                                break
+            except OSError:
+                pass
+            return hits
+
+        if system_name != "Windows" or os.name != "nt":
+            return []
+
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_INFORMATION = 0x0400
+            MEM_COMMIT = 0x1000
+            MEM_PRIVATE = 0x20000
+            PAGE_GUARD = 0x100
+            PAGE_PROTECTION_MASK = 0xFF
+            exec_prots = {0x10, 0x20, 0x40, 0x80}
+
+            is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+
+            class _MBI(ctypes.Structure):
+                _fields_ = (
+                    [
+                        ("BaseAddress", ctypes.c_void_p),
+                        ("AllocationBase", ctypes.c_void_p),
+                        ("AllocationProtect", wintypes.DWORD),
+                    ]
+                    + ([("PartitionId", wintypes.WORD)] if is_64bit else [])
+                    + [
+                        ("RegionSize", ctypes.c_size_t),
+                        ("State", wintypes.DWORD),
+                        ("Protect", wintypes.DWORD),
+                        ("Type", wintypes.DWORD),
+                    ]
+                )
+
+            k32, _, _ = cls._get_win_k32_apis()
+            open_proc = k32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            vq_ex = k32.VirtualQueryEx
+            vq_ex.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(_MBI), ctypes.c_size_t]
+            vq_ex.restype = ctypes.c_size_t
+            close_handle = k32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+
+            handle = open_proc(PROCESS_QUERY_INFORMATION, False, int(pid))
+            if not handle:
+                return []
+
+            findings = []
+            address = 0
+            try:
+                for _ in range(4096):
+                    mbi = _MBI()
+                    if not vq_ex(handle, ctypes.c_void_p(address), ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                        break
+                    prot = mbi.Protect & PAGE_PROTECTION_MASK
+                    if (
+                        mbi.State == MEM_COMMIT
+                        and mbi.Type == MEM_PRIVATE
+                        and prot in exec_prots
+                        and not (mbi.Protect & PAGE_GUARD)
+                    ):
+                        findings.append(f"0x{address:X} ({mbi.RegionSize}B)")
+                        if len(findings) >= 5:
+                            break
+                    if not mbi.RegionSize:
+                        break
+                    nxt = address + mbi.RegionSize
+                    if nxt <= address:
+                        break
+                    address = nxt
+            finally:
+                close_handle(handle)
+            return findings
+        except Exception:
+            return []
+
+    @classmethod
+    def _windows_file_attrs_and_drive(cls, path: str, drive_cache: dict):
         """Return (is_hidden_or_system, is_removable, drive_letter, is_cloud_placeholder)."""
         hidden_or_sys = False
         is_removable = False
@@ -707,15 +1493,8 @@ class SuspiciousProcessesAudit:
         is_cloud = False
 
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            k32 = ctypes.windll.kernel32
-            GetFileAttributesW = k32.GetFileAttributesW
-            GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
-            GetFileAttributesW.restype = wintypes.DWORD
-
-            attrs = int(GetFileAttributesW(path))
+            _, get_attrs, get_drive = cls._get_win_k32_apis()
+            attrs = int(get_attrs(path))
             if attrs != 0xFFFFFFFF:
                 hidden_or_sys = bool(attrs & (0x2 | 0x4))
                 is_cloud = bool(attrs & (0x1000 | 0x00040000 | 0x00400000))
@@ -724,10 +1503,7 @@ class SuspiciousProcessesAudit:
             if len(drive) == 2 and drive[1] == ":":
                 drive_letter = drive.upper()
                 if drive_letter not in drive_cache:
-                    GetDriveTypeW = k32.GetDriveTypeW
-                    GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
-                    GetDriveTypeW.restype = wintypes.UINT
-                    drive_cache[drive_letter] = int(GetDriveTypeW(drive_letter + "\\")) == 2
+                    drive_cache[drive_letter] = int(get_drive(drive_letter + "\\")) == 2
                 is_removable = drive_cache[drive_letter]
         except (ImportError, AttributeError, OSError):
             pass
@@ -768,43 +1544,25 @@ class SuspiciousProcessesAudit:
                 class TOKEN_ELEVATION(ctypes.Structure):
                     _fields_ = [("TokenIsElevated", wintypes.DWORD)]
 
-                k32 = ctypes.windll.kernel32
-                adv = ctypes.windll.advapi32
-
-                OpenProcess = k32.OpenProcess
-                OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-                OpenProcess.restype = wintypes.HANDLE
-
-                CloseHandle = k32.CloseHandle
-                CloseHandle.argtypes = [wintypes.HANDLE]
-                CloseHandle.restype = wintypes.BOOL
-
-                OpenProcessToken = adv.OpenProcessToken
-                OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-                OpenProcessToken.restype = wintypes.BOOL
-
-                GetTokenInformation = adv.GetTokenInformation
-                GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-                GetTokenInformation.restype = wintypes.BOOL
-
-                hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, proc.pid)
+                open_proc, close_handle, _, open_tok, get_tok_info, _, _ = self._get_win_token_apis()
+                hproc = open_proc(PROCESS_QUERY_LIMITED_INFORMATION, False, proc.pid)
                 if not hproc:
                     return None
                 try:
                     htok = wintypes.HANDLE()
-                    if not OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+                    if not open_tok(hproc, TOKEN_QUERY, ctypes.byref(htok)):
                         return None
                     try:
                         elev = TOKEN_ELEVATION()
                         ret_len = wintypes.DWORD(0)
-                        if GetTokenInformation(
+                        if get_tok_info(
                             htok, TokenElevation, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
                         ):
                             return bool(elev.TokenIsElevated)
                     finally:
-                        CloseHandle(htok)
+                        close_handle(htok)
                 finally:
-                    CloseHandle(hproc)
+                    close_handle(hproc)
             except (ImportError, AttributeError, OSError):
                 return None
             return None
@@ -930,20 +1688,39 @@ class SuspiciousProcessesAudit:
                 self._preload_windows_persistence()
             )
             scheduled_execs = self._preload_windows_scheduled_tasks()
+            (
+                svc_reg_path,
+                svc_reg_name,
+                svc_recent_path,
+                svc_recent_name,
+            ) = self._preload_windows_service_persistence()
+            def_excl_paths, def_excl_procs = self._preload_windows_defender_exclusions()
             posix_persisted = set()
         else:
             run_execs = {}
             runonce_execs = winlogon_execs = startup_execs = ifeo_execs = set()
             scheduled_execs = {}
+            svc_reg_path = svc_reg_name = svc_recent_path = svc_recent_name = {}
+            def_excl_paths = def_excl_procs = set()
             posix_persisted = self._preload_posix_persistence()
 
+        bare_lolbin_tokens = {self._strip_extension(lb) for lb in lolbins} | set(lolbins)
+        scan_now = time.time()
+        try:
+            boot_grace = (scan_now - psutil.boot_time()) < 180
+        except Exception:
+            boot_grace = False
+
         drive_cache: dict[str, bool] = {}
+        pe_name_cache: dict[str, tuple[str, ...]] = {}
+        dir_sideload_cache: dict[str, bool] = {}
+        dll_sig_cache: dict[str, str] = {}
         total_scanned = 0
         access_denied_count = 0
         candidates = []
 
         # --- Pass 1: Fast in-memory heuristics across all processes ---
-        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        for proc in psutil.process_iter(["pid", "ppid", "name", "cmdline"]):
             try:
                 pid = proc.pid
                 if pid == self_pid:
@@ -953,8 +1730,10 @@ class SuspiciousProcessesAudit:
                 if not pname:
                     continue
                 pname_stem = self._strip_extension(pname)
-                raw_cmdline = " ".join(proc.info.get("cmdline") or [])
+                cmd_list = proc.info.get("cmdline") or []
+                raw_cmdline = " ".join(cmd_list)
                 cmdline = raw_cmdline.lower()
+                args_cmdline = " ".join(cmd_list[1:]).lower() if len(cmd_list) > 1 else ""
 
                 path = None
                 deleted_binary = False
@@ -970,6 +1749,9 @@ class SuspiciousProcessesAudit:
                     access_denied_count += 1
 
                 total_scanned += 1
+                if is_win and self._is_verified_kernel_minimal(proc, pname, path, raw_cmdline):
+                    continue
+
                 norm_path = (
                     (os.path.normcase(os.path.abspath(path)) if is_win else path.replace("\\", "/"))
                     if path
@@ -995,8 +1777,17 @@ class SuspiciousProcessesAudit:
                             reasons.append(f"Suspicious remote port ({c.raddr.port})")
                             break
 
-                # 3. Suspicious command-line patterns
-                matched_cmds = [pat for pat, rx in cmd_patterns if rx.search(cmdline)]
+                # 3. Suspicious command-line patterns (match bare LOLBin names in args only)
+                matched_cmds = []
+                for pat, rx in cmd_patterns:
+                    pat_low = pat.lower()
+                    target_cmd = (
+                        args_cmdline
+                        if (" " not in pat_low and not pat_low.startswith("-") and pat_low in bare_lolbin_tokens)
+                        else cmdline
+                    )
+                    if target_cmd and rx.search(target_cmd):
+                        matched_cmds.append(pat)
                 if matched_cmds:
                     risk += 20
                     cmd_preview = self._format_cmdline_preview(raw_cmdline)
@@ -1006,6 +1797,23 @@ class SuspiciousProcessesAudit:
                         if cmd_preview
                         else f"Suspicious cmdline ({pat_text})"
                     )
+
+                # 3b. Base64 -EncodedCommand decoding & escape obfuscation (cross-platform)
+                is_shell_or_lolbin = (
+                    pname in lolbins
+                    or pname_stem in ("powershell", "pwsh", "cmd", "bash", "sh", "zsh")
+                )
+                decoded_hits, has_escape_obf = self._inspect_cmdline_obfuscation(
+                    raw_cmdline, is_shell_or_lolbin, cmd_patterns
+                )
+                if decoded_hits:
+                    risk += 20
+                    reasons.append(
+                        f"Decoded Base64 cmdline ({', '.join(decoded_hits[:3])})"
+                    )
+                if has_escape_obf:
+                    risk += 20
+                    reasons.append("Obfuscated command line (escape characters)")
 
                 # 4. Parent process anomalies
                 parent_info = None
@@ -1080,12 +1888,12 @@ class SuspiciousProcessesAudit:
                     if startup_src:
                         risk += 10
                         reasons.append(f"Found in startup persistence ({', '.join(startup_src)})")
-                    if pname in ifeo_execs or pname_stem in ifeo_execs:
-                        risk += 30
-                        reasons.append("Found in IFEO Debugger persistence")
-                elif posix_persisted and (pname in posix_persisted or pname_stem in posix_persisted):
-                    risk += 10
-                    reasons.append("Found in startup/scheduled persistence")
+                    matched_ifeo = bool(pname in ifeo_execs or pname_stem in ifeo_execs)
+                else:
+                    matched_ifeo = False
+                    if posix_persisted and (pname in posix_persisted or pname_stem in posix_persisted):
+                        risk += 10
+                        reasons.append("Found in startup/scheduled persistence")
 
                 # 6. Deleted / ghost executable on disk
                 if deleted_binary:
@@ -1104,10 +1912,13 @@ class SuspiciousProcessesAudit:
                     except OSError:
                         pass
 
-                # 7. Windows NTFS ADS / removable / hidden / MOTW, or macOS quarantine
+                # 7. Windows UNC / NTFS ADS / removable / hidden / MOTW, or macOS quarantine
                 is_cloud = False
                 if path:
                     if is_win:
+                        if self._is_unc_path(path):
+                            risk += 20
+                            reasons.append("Executed from network share (UNC/WebDAV)")
                         stripped = path[4:] if path.startswith("\\\\?\\") else path
                         if len(stripped) > 2 and ":" in stripped[2:]:
                             risk += 30
@@ -1132,6 +1943,62 @@ class SuspiciousProcessesAudit:
                         if self._macos_has_quarantine(path):
                             risk += 20
                             reasons.append("Downloaded executable (macOS quarantine)")
+
+                # 7b. Windows PE OriginalFilename masquerading, Service/Defender & sideload pre-checks
+                in_user_writable = False
+                masqueraded_orig = None
+                masqueraded_lolbin = False
+                matched_svc_recent: list[str] = []
+                matched_svc_reg: list[str] = []
+                matched_def_excl = False
+                has_sideload_candidate = False
+                token_info = None
+                if is_win and path:
+                    path_low_cmp = (norm_path or path).lower()
+                    in_user_writable = bool(
+                        not is_system_path
+                        and not is_app_path
+                        and any(m in path_low_cmp for m in self._USER_WRITABLE_PATH_MARKERS)
+                    )
+                    if not is_system_path and not is_cloud:
+                        for orig in self._get_pe_original_names(path, pe_name_cache):
+                            if (
+                                orig != pname
+                                and orig in (known_system | lolbins)
+                                and (pname, orig) not in self._BENIGN_PE_RENAMES
+                            ):
+                                masqueraded_orig = orig
+                                if orig in lolbins:
+                                    masqueraded_lolbin = True
+                                    if not has_escape_obf:
+                                        _, has_escape_obf = self._inspect_cmdline_obfuscation(
+                                            raw_cmdline, True, cmd_patterns
+                                        )
+                                        if has_escape_obf:
+                                            risk += 20
+                                            reasons.append("Obfuscated command line (escape characters)")
+                                break
+                        has_sideload_candidate = self._dir_has_sideload_target(
+                            path, dir_sideload_cache
+                        )
+                    if norm_path:
+                        matched_svc_recent = list(svc_recent_path.get(norm_path) or [])
+                        if not matched_svc_recent and in_user_writable:
+                            matched_svc_recent = list(svc_recent_name.get(pname) or [])
+                        if not matched_svc_recent:
+                            matched_svc_reg = list(svc_reg_path.get(norm_path) or [])
+                            if not matched_svc_reg and in_user_writable:
+                                matched_svc_reg = list(svc_reg_name.get(pname) or [])
+                        if pname in def_excl_procs or any(
+                            norm_path == ep or norm_path.startswith(ep + "\\")
+                            for ep in def_excl_paths
+                        ):
+                            matched_def_excl = True
+                    if in_user_writable:
+                        token_info = self._inspect_process_token(pid)
+                        if token_info[0] is True:
+                            risk += 30
+                            reasons.append("SYSTEM process running from user-writable path")
 
                 # 8. Suspicious executable path
                 in_suspicious_loc = False
@@ -1258,8 +2125,8 @@ class SuspiciousProcessesAudit:
                         risk += 10
                         reasons.append(f"{len(ext_conns)} active external connections")
 
-                # 12. LOLBin correlation
-                if pname in lolbins:
+                # 12. LOLBin correlation (including PE-masqueraded LOLBins)
+                if pname in lolbins or masqueraded_lolbin:
                     if not has_traffic and (incoming or outgoing):
                         if incoming and outgoing:
                             risk += 20
@@ -1271,19 +2138,30 @@ class SuspiciousProcessesAudit:
                             risk += 10
                             reasons.append("Outbound traffic detected")
                         has_traffic = True
-                    if matched_cmds or has_traffic:
+                    if matched_cmds or decoded_hits or has_escape_obf or has_traffic:
                         lolbin_triggers = []
                         if matched_cmds:
                             lolbin_triggers.append(
                                 f"cmdline [{', '.join(matched_cmds[:2])}]"
                             )
+                        if decoded_hits:
+                            lolbin_triggers.append(
+                                f"base64 [{', '.join(decoded_hits[:2])}]"
+                            )
+                        if has_escape_obf:
+                            lolbin_triggers.append("obfuscated cmdline")
                         if "Inbound + outbound communications" in reasons:
                             lolbin_triggers.append("inbound + outbound traffic")
                         elif "Inbound traffic detected" in reasons:
                             lolbin_triggers.append("inbound traffic")
                         elif "Outbound traffic detected" in reasons:
                             lolbin_triggers.append("outbound traffic")
-                        lolbin_parts = [pname]
+                        lolbin_label = (
+                            f"{pname} (masqueraded {masqueraded_orig})"
+                            if masqueraded_lolbin and masqueraded_orig
+                            else pname
+                        )
+                        lolbin_parts = [lolbin_label]
                         if lolbin_triggers:
                             lolbin_parts.append(
                                 f"trigger: {' + '.join(lolbin_triggers)}"
@@ -1295,16 +2173,33 @@ class SuspiciousProcessesAudit:
                             f"Potential LOLBin execution ({'; '.join(lolbin_parts)})"
                         )
 
-                # Keep candidate for Pass 2 if preliminary score can plausibly cross threshold
-                if risk >= 20:
+                # Keep candidate for Pass 2 if preliminary score or Pass-2 indicators can cross threshold
+                promote_pass2 = (
+                    risk >= 20
+                    or matched_ifeo
+                    or bool(masqueraded_orig)
+                    or has_sideload_candidate
+                    or bool(matched_svc_recent)
+                    or (matched_def_excl and risk >= 10)
+                )
+                if promote_pass2:
                     candidates.append({
                         "proc": proc,
                         "pid": pid,
                         "name": pname,
                         "path": path,
                         "is_system_path": is_system_path,
+                        "is_app_path": is_app_path,
                         "in_suspicious_loc": in_suspicious_loc,
+                        "in_user_writable": in_user_writable,
                         "is_cloud": is_cloud,
+                        "matched_ifeo": matched_ifeo,
+                        "masqueraded_orig": masqueraded_orig,
+                        "matched_svc_recent": matched_svc_recent,
+                        "matched_svc_reg": matched_svc_reg,
+                        "matched_def_excl": matched_def_excl,
+                        "has_sideload_candidate": has_sideload_candidate,
+                        "token_info": token_info,
                         "risk": risk,
                         "reasons": reasons,
                     })
@@ -1312,7 +2207,7 @@ class SuspiciousProcessesAudit:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        # --- Pass 2: Candidate-only enrichment (batched signing, modules, entropy, elevation) ---
+        # --- Pass 2: Candidate-only enrichment (batched signing, modules, entropy, elevation, v2.5.0 checks) ---
         candidates.sort(key=lambda c: -c["risk"])
         sig_paths = [
             c["path"]
@@ -1328,6 +2223,7 @@ class SuspiciousProcessesAudit:
             pname = cand["name"]
             path = cand["path"]
             is_system_path = cand["is_system_path"]
+            is_app_path = cand["is_app_path"]
             risk = cand["risk"]
             reasons = list(cand["reasons"])
 
@@ -1347,6 +2243,55 @@ class SuspiciousProcessesAudit:
                     risk += 10
                     reasons.append("Unknown signature status")
 
+            is_ms_signed = (
+                is_win
+                and sig_status == "Valid"
+                and signer.strip().lower() in self._MICROSOFT_SIGNERS
+            )
+            is_verified_sys_or_app = sig_status == "Valid" and (is_system_path or is_app_path)
+
+            if is_win:
+                if cand["matched_ifeo"] and not (is_ms_signed or (sig_status == "Valid" and is_system_path)):
+                    risk += 30
+                    reasons.append("Found in IFEO Debugger persistence")
+                if cand["masqueraded_orig"] and not (is_ms_signed and is_system_path):
+                    risk += 30
+                    reasons.append(f"Masqueraded binary (PE OriginalFilename: {cand['masqueraded_orig']})")
+
+                tok_info = cand["token_info"]
+                if tok_info is None:
+                    tok_info = self._inspect_process_token(pid)
+                _is_sys_sid, has_se_debug = tok_info
+                if has_se_debug and not is_verified_sys_or_app:
+                    risk += 20
+                    reasons.append("SeDebugPrivilege enabled")
+
+                if cand["matched_svc_recent"] and not is_verified_sys_or_app:
+                    risk += 20
+                    svc_lbl = ", ".join(dict.fromkeys(cand["matched_svc_recent"][:2]))
+                    reasons.append(f"Recently installed service persistence ({svc_lbl})")
+                elif cand["matched_svc_reg"] and not is_verified_sys_or_app:
+                    risk += 10
+                    svc_lbl = ", ".join(dict.fromkeys(cand["matched_svc_reg"][:2]))
+                    reasons.append(f"Found in Windows service persistence ({svc_lbl})")
+
+                if cand["matched_def_excl"] and not is_verified_sys_or_app:
+                    risk += 20
+                    reasons.append("Matched Windows Defender exclusion")
+
+                if (
+                    sig_status == "Valid"
+                    and path
+                    and not is_system_path
+                    and cand["has_sideload_candidate"]
+                ):
+                    sideloaded = self._find_sideloaded_dlls(proc, path, dll_sig_cache)
+                    if sideloaded:
+                        risk += 30
+                        reasons.append(
+                            f"Potential DLL sideloading ({', '.join(sideloaded[:3])})"
+                        )
+
             elevated = self._is_process_elevated(proc)
             if elevated is True:
                 if not is_win and cand["in_suspicious_loc"]:
@@ -1355,18 +2300,19 @@ class SuspiciousProcessesAudit:
                 else:
                     reasons.append("Elevated process")
 
-            # Candidate-only loaded module, uptime, size & entropy checks for non-valid-signed processes
+            # Candidate-only loaded module, uptime, size, entropy & private exec memory checks
             if sig_status != "Valid":
-                try:
-                    ct = proc.create_time()
-                    uptime = time.time() - ct
-                    if 0 <= uptime < 120:
-                        risk += 10
-                        reasons.append(
-                            f"Recently spawned process (uptime: {int(uptime)}s)"
-                        )
-                except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
-                    pass
+                if not boot_grace:
+                    try:
+                        ct = proc.create_time()
+                        uptime = scan_now - ct
+                        if 0 <= uptime < 120:
+                            risk += 10
+                            reasons.append(
+                                f"Recently spawned process (uptime: {int(uptime)}s)"
+                            )
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
+                        pass
 
                 mod_anomalies = self._module_anomalies(proc, suspicious_locations)
                 if mod_anomalies:
@@ -1390,12 +2336,17 @@ class SuspiciousProcessesAudit:
                         risk += 10
                         reasons.append(f"High entropy ({ent:.2f})")
 
+                inj_hits = self._check_private_exec_memory(pid, self.system)
+                if inj_hits:
+                    risk += 10
+                    reasons.append(f"Private executable memory detected ({len(inj_hits)} region(s))")
+
             # Native OS system process risk reduction (never discount abused LOLBins)
             if is_win and pid in self._SPECIAL_SYSTEM_PIDS:
                 risk = max(risk - 20, 0)
                 reasons.append("Special system process")
             elif pname in known_system and pname not in lolbins and is_system_path:
-                if not is_win or (sig_status == "Valid" and "microsoft" in signer.lower()):
+                if not is_win or is_ms_signed:
                     risk = max(risk - 20, 0)
                     reasons.append("Verified system process")
 

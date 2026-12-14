@@ -299,18 +299,26 @@ class SuspiciousProxyAudit:
             ]
             pac = hkcu_pac or hklm_pac or pol_pac
 
+        manual_entries = []
+        raw_servers = []
+        seen_servers = set()
         for enabled, server, prefix in sources:
             if enabled and server:
-                manual = f"{prefix}{server}"
-                raw_manual = server
-                break
+                s_key = server.strip().lower()
+                if s_key not in seen_servers:
+                    seen_servers.add(s_key)
+                    manual_entries.append(f"{prefix}{server}")
+                    raw_servers.append(server)
+
+        manual = "; ".join(manual_entries) if manual_entries else None
+        raw_manual = "; ".join(raw_servers) if raw_servers else ""
 
         return {
             "manual": manual,
             "raw_manual": raw_manual,
             "pac": pac,
             "autodetect": hkcu_auto,
-            "policy_enforced": bool(pol_enable and (pol_server or pol_pac))
+            "policy_enforced": bool((pol_enable and pol_server) or pol_pac)
             or (pol_per_user == 0),
         }
 

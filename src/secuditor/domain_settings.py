@@ -647,6 +647,14 @@ class DomainSettingsAudit:
         report["users"]["status"] = "detected"
 
     def _windows_laps(self, report):
+        if self._is_windows_domain_controller():
+            report["laps"] = {
+                "status": "not_applicable",
+                "value": "N/A (Domain Controller)",
+                "source": "Windows registry",
+            }
+            return
+
         # Legacy LAPS policy and Windows LAPS policy (Policies + Config) are distinct.
         legacy_path = r"SOFTWARE\Policies\Microsoft Services\AdmPwd"
         legacy = self._windows_registry_value(legacy_path, "AdmPwdEnabled")
@@ -681,15 +689,42 @@ class DomainSettingsAudit:
                 "source": "Windows registry",
             }
         else:
-            report["laps"] = {
-                "status": "unknown",
-                "value": None,
-                "source": "Windows registry",
-            }
-            report["limitations"].append(
-                "No recognized LAPS policy values were found. "
-                "This does not prove that LAPS is absent or unconfigured."
-            )
+            has_unrecognized_values = False
+            try:
+                import winreg
+
+                access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+                for kp in (
+                    legacy_path,
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS",
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config",
+                ):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, kp, 0, access) as k:
+                            if winreg.QueryInfoKey(k)[1] > 0:
+                                has_unrecognized_values = True
+                                break
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+
+            if has_unrecognized_values:
+                report["laps"] = {
+                    "status": "unknown",
+                    "value": None,
+                    "source": "Windows registry",
+                }
+                report["limitations"].append(
+                    "LAPS registry keys exist without recognized policy values; "
+                    "effective LAPS configuration could not be confirmed."
+                )
+            else:
+                report["laps"] = {
+                    "status": "not_detected",
+                    "value": None,
+                    "source": "Windows registry",
+                }
 
     @staticmethod
     def _ntlm_verdict(
@@ -770,12 +805,23 @@ class DomainSettingsAudit:
                 block_ntlmv1_sso,
             )
         ):
-            report["ntlm_policy"] = {
-                "status": "unknown",
-                "value": None,
-                "source": "Windows registry",
-            }
-            return
+            lsa_readable = False
+            try:
+                import winreg
+
+                access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, lsa, 0, access):
+                    lsa_readable = True
+            except Exception:
+                lsa_readable = False
+
+            if not lsa_readable:
+                report["ntlm_policy"] = {
+                    "status": "unknown",
+                    "value": None,
+                    "source": "Windows registry",
+                }
+                return
 
         descriptions = {
             0: "Send LM and NTLM responses",

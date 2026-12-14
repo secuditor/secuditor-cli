@@ -196,6 +196,12 @@ class GatewayDiscoveryAudit:
         "tailscale",
         "nordlynx",
         "zerotier",
+        "anyconnect",
+        "forti",
+        "globalprotect",
+        "mullvad",
+        "openvpn",
+        "protonvpn",
     )
 
     def __init__(self, timeout=8.0, external_ip_timeout=3.0):
@@ -262,6 +268,22 @@ class GatewayDiscoveryAudit:
                             gateways["IPv6"] = gateways["IPv6"] or clean_hop
                         else:
                             gateways["IPv4"] = gateways["IPv4"] or clean_hop
+
+            if not gateways["IPv4"]:
+                route_out = self._run(["route.exe", "print", "-4", "0.0.0.0"]) or ""
+                route_rows = []
+                for line in route_out.splitlines():
+                    m = re.match(
+                        r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s*$",
+                        line,
+                    )
+                    if m:
+                        gw, metric = m.group(1), int(m.group(3))
+                        if self._is_valid_ip(gw):
+                            route_rows.append((metric, gw))
+                if route_rows:
+                    route_rows.sort(key=lambda r: r[0])
+                    gateways["IPv4"] = route_rows[0][1]
 
             if not gateways["IPv4"] and not gateways["IPv6"]:
                 out = self._run(["ipconfig.exe", "/all"]) or ""
@@ -712,6 +734,8 @@ class GatewayDiscoveryAudit:
                 with urllib.request.urlopen(
                     req, timeout=self.external_ip_timeout, context=ctx
                 ) as resp:
+                    if getattr(resp, "status", 200) != 200:
+                        continue
                     candidate = resp.read(128).decode("utf-8", errors="ignore").strip()
                     if self._is_valid_ip(candidate):
                         return candidate
@@ -727,10 +751,28 @@ class GatewayDiscoveryAudit:
 
     @staticmethod
     def detect_nat(local_ip: str | None, external_ip: str | None) -> str:
-        """Compare active local IPv4 address against external public IP."""
-        if not local_ip or not external_ip or external_ip == "Unavailable":
+        """Compare active local IPv4 address(es) against external public IP."""
+        if not external_ip or external_ip == "Unavailable":
             return "Unable to determine"
-        return "Detected" if local_ip != external_ip else "Not Detected"
+        if local_ip:
+            return "Detected" if local_ip != external_ip else "Not Detected"
+        # Multi-interface local IPv4 fallback (e.g. /32 PPP/VPN or off-subnet default gateway).
+        try:
+            local_v4s = set()
+            for entries in psutil.net_if_addrs().values():
+                for addr in entries:
+                    if addr.family == socket.AF_INET and addr.address:
+                        try:
+                            ip_obj = ipaddress.IPv4Address(addr.address)
+                            if not (ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified):
+                                local_v4s.add(str(ip_obj))
+                        except ValueError:
+                            continue
+            if local_v4s:
+                return "Not Detected" if external_ip in local_v4s else "Detected"
+        except Exception:
+            pass
+        return "Unable to determine"
 
     def detect_vpn(self) -> str:
         """Detect active VPN tunnel adapters via psutil."""

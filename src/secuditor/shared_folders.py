@@ -209,7 +209,19 @@ class SharedFoldersAudit:
                 ):
                     return ["(Unable to inspect ACL)"], False
 
-                denied_sids = set()
+                def _expand_file_mask(raw_mask: int) -> int:
+                    m = int(raw_mask) & 0xFFFFFFFF
+                    if m & GENERIC_ALL:
+                        m |= FILE_ALL_ACCESS
+                    if m & GENERIC_READ:
+                        m |= FILE_GENERIC_READ
+                    if m & GENERIC_WRITE:
+                        m |= FILE_GENERIC_WRITE
+                    if m & GENERIC_EXECUTE:
+                        m |= FILE_GENERIC_EXECUTE
+                    return m
+
+                denied_masks: dict[str, int] = {}
                 allow_types = {
                     ACCESS_ALLOWED_ACE_TYPE,
                     ACCESS_ALLOWED_OBJECT_ACE_TYPE,
@@ -265,7 +277,9 @@ class SharedFoldersAudit:
                     account = _resolve_sid(sid_ptr, sid_str)
 
                     if ace_type in deny_types:
-                        denied_sids.add(sid_str)
+                        denied_masks[sid_str] = (
+                            denied_masks.get(sid_str, 0) | _expand_file_mask(access_mask)
+                        )
                         if sid_str != "S-1-5-18":
                             perms.append(f"{account}: Denied")
                         continue
@@ -274,36 +288,22 @@ class SharedFoldersAudit:
                     if sid_str == "S-1-5-18":
                         continue
 
-                    if (
-                        sid_str in ("S-1-1-0", "S-1-5-7")
-                        and sid_str not in denied_sids
-                    ):
+                    effective_mask = _expand_file_mask(access_mask) & ~denied_masks.get(sid_str, 0)
+                    if not effective_mask:
+                        continue
+
+                    if sid_str in ("S-1-1-0", "S-1-5-7"):
                         everyone_detected = True
 
                     rights = []
-                    if (
-                        (access_mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS
-                        or bool(access_mask & GENERIC_ALL)
-                    ):
+                    if (effective_mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS:
                         rights = ["Full Control"]
                     else:
-                        if (
-                            (access_mask & FILE_GENERIC_READ)
-                            == FILE_GENERIC_READ
-                            or bool(access_mask & GENERIC_READ)
-                        ):
+                        if (effective_mask & FILE_GENERIC_READ) == FILE_GENERIC_READ:
                             rights.append("Read")
-                        if (
-                            (access_mask & FILE_GENERIC_WRITE)
-                            == FILE_GENERIC_WRITE
-                            or bool(access_mask & GENERIC_WRITE)
-                        ):
+                        if (effective_mask & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE:
                             rights.append("Write")
-                        if (
-                            (access_mask & FILE_GENERIC_EXECUTE)
-                            == FILE_GENERIC_EXECUTE
-                            or bool(access_mask & GENERIC_EXECUTE)
-                        ):
+                        if (effective_mask & FILE_GENERIC_EXECUTE) == FILE_GENERIC_EXECUTE:
                             rights.append("Execute")
 
                     perms.append(
@@ -385,6 +385,7 @@ class SharedFoldersAudit:
                                 "Name": entry.shi2_netname or "",
                                 "Path": entry.shi2_path or "",
                                 "Description": entry.shi2_remark or "",
+                                "Type": int(entry.shi2_type),
                             })
                 finally:
                     if buf.value:
@@ -401,7 +402,7 @@ class SharedFoldersAudit:
         if raw_shares is None and find_powershell():
             data = run_powershell(
                 "Get-CimInstance Win32_Share -ErrorAction SilentlyContinue "
-                "| Select-Object Name,Path,Description | ConvertTo-Json -Compress",
+                "| Select-Object Name,Path,Description,Type | ConvertTo-Json -Compress",
                 timeout=self.timeout,
                 parse_json=True,
             )
@@ -419,6 +420,14 @@ class SharedFoldersAudit:
             name = str(item.get("Name") or "").strip()
             if not name or name.upper() in self._SKIP_ADMIN_SHARES:
                 continue
+            raw_type = item.get("Type")
+            try:
+                stype = int(raw_type) if raw_type is not None else None
+            except (TypeError, ValueError):
+                stype = None
+            # Keep only Disk Tree shares (STYPE_DISKTREE == 0 in lower 28 bits).
+            if stype is not None and (stype & 0x0FFFFFFF) != 0:
+                continue
             path = str(item.get("Path") or "").strip()
             desc = str(item.get("Description") or "").strip()
             if path:
@@ -427,12 +436,13 @@ class SharedFoldersAudit:
                 permissions = ["(No local path)"]
                 everyone_flag = False
 
+            is_special = bool(stype is not None and (stype & 0x80000000))
             shares.append({
                 "name": name,
                 "path": path or None,
                 "protocol": "SMB",
                 "description": desc or "None",
-                "admin_share": self._is_builtin_admin_share(name),
+                "admin_share": is_special or self._is_builtin_admin_share(name),
                 "everyone_accessible": everyone_flag,
                 "permissions": permissions,
             })
@@ -695,12 +705,24 @@ class SharedFoldersAudit:
             for s in shares
             if s.get("everyone_accessible") and not s.get("admin_share")
         )
+        custom_shares = [s for s in shares if not s.get("admin_share")]
+        unverified = sum(
+            1
+            for s in custom_shares
+            if not s.get("permissions")
+            or all(
+                str(p).strip().startswith("(") and str(p).strip().endswith(")")
+                for p in (s.get("permissions") or [])
+            )
+        )
 
         return {
             "platform": self.system,
             "hostname": socket.gethostname(),
             "count": len(shares),
+            "custom_count": len(custom_shares),
             "exposed_count": exposed,
+            "unverified_count": unverified,
             "shares": shares,
             "notes": [
                 "Default Windows ADMIN$ and IPC$ shares are excluded.",
