@@ -704,17 +704,21 @@ class PasswordPolicyAudit:
         # login.defs supplies defaults; PAM and other authentication
         # providers may override them.
         login_defs = {}
-
-        try:
-            with open(
-                "/etc/login.defs", encoding="utf-8", errors="replace"
-            ) as file:
-                for line in file:
-                    line = line.split("#", 1)[0].strip()
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        login_defs[parts[0].upper()] = parts[1]
-        except OSError:
+        login_defs_read = False
+        for defs_path in ("/usr/etc/login.defs", "/etc/login.defs"):
+            try:
+                with open(
+                    defs_path, encoding="utf-8", errors="replace"
+                ) as file:
+                    login_defs_read = True
+                    for line in file:
+                        line = line.split("#", 1)[0].strip()
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            login_defs[parts[0].upper()] = parts[1]
+            except OSError:
+                continue
+        if not login_defs_read:
             report["limitations"].append(
                 "Unable to read /etc/login.defs."
             )
@@ -733,13 +737,17 @@ class PasswordPolicyAudit:
                 )
 
         # Linux password complexity and lockout are usually enforced by PAM
-        # modules (pam_pwquality, pam_passwdqc, pam_faillock).
+        # modules (pam_pwquality, pam_passwdqc, pam_faillock, pam_tally2, pam_pwhistory).
         pam_files = [
             "/etc/pam.d/common-password",
             "/etc/pam.d/common-auth",
             "/etc/pam.d/system-auth",
             "/etc/pam.d/password-auth",
             "/etc/pam.d/passwd",
+            "/usr/lib/pam.d/common-password",
+            "/usr/lib/pam.d/common-auth",
+            "/usr/lib/pam.d/system-auth",
+            "/usr/lib/pam.d/password-auth",
         ]
 
         found_pam = False
@@ -748,6 +756,7 @@ class PasswordPolicyAudit:
         bio_modules = []
         pam_minlen = None
         pam_unix_minlen = None
+        pam_history = None
 
         for path in pam_files:
             try:
@@ -779,8 +788,16 @@ class PasswordPolicyAudit:
                     ml = re.search(r"\bminlen\s*=\s*(\d+)", line)
                     if ml:
                         pam_unix_minlen = int(ml.group(1))
+                    rem = re.search(r"\bremember\s*=\s*(\d+)", line)
+                    if rem:
+                        pam_history = int(rem.group(1))
 
-                if re.search(r"\bpam_faillock\.so\b", line):
+                if re.search(r"\bpam_pwhistory\.so\b", line):
+                    rem = re.search(r"\bremember\s*=\s*(\d+)", line)
+                    if rem:
+                        pam_history = int(rem.group(1))
+
+                if re.search(r"\bpam_(?:faillock|tally2)\.so\b", line):
                     for opt in ("deny", "unlock_time", "fail_interval"):
                         m = re.search(rf"\b{opt}\s*=\s*(\d+)", line)
                         if m:
@@ -790,6 +807,27 @@ class PasswordPolicyAudit:
                     bio_modules.append("Fingerprint")
                 if re.search(r"\bpam_u2f\.so\b", line) and "U2F/FIDO2" not in bio_modules:
                     bio_modules.append("U2F/FIDO2")
+
+        # Read /etc/security/pwhistory.conf if pam_pwhistory didn't specify remember= inline
+        if pam_history is None:
+            try:
+                with open(
+                    "/etc/security/pwhistory.conf",
+                    encoding="utf-8",
+                    errors="replace",
+                ) as file:
+                    for line in file:
+                        line = line.split("#", 1)[0].strip()
+                        m = re.match(r"^remember\s*=\s*(\d+)$", line)
+                        if m:
+                            pam_history = int(m.group(1))
+            except OSError:
+                pass
+
+        if pam_history is not None:
+            report["settings"]["password_history"] = self._setting(
+                pam_history, "detected"
+            )
 
         if bio_modules:
             report["settings"]["pin_or_biometrics"] = self._setting(
@@ -951,12 +989,95 @@ class PasswordPolicyAudit:
             "are defaults and do not necessarily represent effective policy."
         )
 
+    @classmethod
+    def _parse_macos_account_policies(cls, plist_data, report):
+        """Extract standard password/lockout settings from macOS pwpolicy XML plist."""
+        if not isinstance(plist_data, dict):
+            return
+
+        complexity_rules = []
+        for cat_key in (
+            "policyCategoryPasswordContent",
+            "policyCategoryAuthentication",
+            "policyCategoryPasswordChange",
+        ):
+            entries = plist_data.get(cat_key)
+            if not isinstance(entries, list):
+                continue
+            for rule in entries:
+                if not isinstance(rule, dict):
+                    continue
+                params = rule.get("policyParameters")
+                params = params if isinstance(params, dict) else {}
+                content = str(rule.get("policyContent") or "")
+
+                # Minimum password length
+                min_len = params.get("minimumLength")
+                if isinstance(min_len, int) and min_len > 0:
+                    report["settings"]["minimum_length"] = cls._setting(min_len, "detected")
+                else:
+                    m_len = re.search(r"\.\{(\d+),\}", content)
+                    if m_len and report["settings"]["minimum_length"]["value"] is None:
+                        report["settings"]["minimum_length"] = cls._setting(
+                            int(m_len.group(1)), "detected"
+                        )
+
+                # Password history
+                hist = params.get("policyAttributePasswordHistoryDepth")
+                if isinstance(hist, int) and hist >= 0:
+                    report["settings"]["password_history"] = cls._setting(hist, "detected")
+
+                # Max password age (days)
+                max_days = params.get("policyAttributeExpiresEveryNDays")
+                if isinstance(max_days, (int, float)) and max_days >= 0:
+                    report["settings"]["maximum_age_days"] = cls._setting(
+                        int(max_days) if float(max_days).is_integer() else round(float(max_days), 2),
+                        "detected",
+                    )
+
+                # Lockout threshold & auto-enable duration
+                max_fail = params.get("policyAttributeMaximumFailedAuthentications")
+                if isinstance(max_fail, int) and max_fail >= 0:
+                    report["settings"]["lockout_threshold"] = cls._setting(max_fail, "detected")
+
+                auto_enable = params.get("policyAttributeAutoEnableInSeconds")
+                if isinstance(auto_enable, (int, float)) and auto_enable >= 0:
+                    report["settings"]["lockout_duration_minutes"] = cls._setting(
+                        round(float(auto_enable) / 60.0, 2), "detected"
+                    )
+
+                # Complexity indicators in password-content rules
+                if cat_key == "policyCategoryPasswordContent":
+                    for ckey in (
+                        "minimumLetters",
+                        "minimumAlphaCharacters",
+                        "minimumNumericCharacters",
+                        "minimumSymbols",
+                        "minimumUpperCaseCharacters",
+                        "minimumLowerCaseCharacters",
+                    ):
+                        cval = params.get(ckey)
+                        if isinstance(cval, int) and cval > 0:
+                            complexity_rules.append(f"{ckey}={cval}")
+                    if not complexity_rules and re.search(
+                        r"\[A-Z\]|\[a-z\]|\[0-9\]|\[\^a-zA-Z0-9\]", content
+                    ):
+                        ident = str(rule.get("policyIdentifier") or "regex-rule")
+                        complexity_rules.append(ident)
+
+        if complexity_rules:
+            report["settings"]["complexity"] = cls._setting(True, "detected")
+
     def _audit_macos(self, report):
         # Try modern account policies plist first, then legacy global policy.
         account_policies = self._run(["pwpolicy", "-getaccountpolicies"])
         if account_policies and "<plist" in account_policies:
             try:
-                xml_start = account_policies.index("<?xml")
+                xml_start = (
+                    account_policies.index("<?xml")
+                    if "<?xml" in account_policies
+                    else account_policies.index("<plist")
+                )
                 plist_data = plistlib.loads(
                     account_policies[xml_start:].encode("utf-8")
                 )
@@ -964,6 +1085,7 @@ class PasswordPolicyAudit:
                     "value": plist_data,
                     "status": "detected",
                 }
+                self._parse_macos_account_policies(plist_data, report)
             except (ValueError, plistlib.InvalidFileException):
                 pass
 

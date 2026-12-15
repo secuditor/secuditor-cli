@@ -59,7 +59,10 @@ class SystemSettingsAudit:
         key_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
         product = read_registry_value("HKLM", key_path, "ProductName")
         edition_id = read_registry_value("HKLM", key_path, "EditionID")
-        display_ver = read_registry_value("HKLM", key_path, "DisplayVersion")
+        display_ver = (
+            read_registry_value("HKLM", key_path, "DisplayVersion")
+            or read_registry_value("HKLM", key_path, "ReleaseId")
+        )
         build_raw = (
             read_registry_value("HKLM", key_path, "CurrentBuildNumber")
             or read_registry_value("HKLM", key_path, "CurrentBuild")
@@ -337,6 +340,8 @@ class SystemSettingsAudit:
                     if not isinstance(item, dict):
                         continue
                     maker = str(item.get("sppci_vendor") or "").strip()
+                    if maker.startswith("sppci_vendor_"):
+                        maker = maker[len("sppci_vendor_"):].replace("_", " ").strip()
                     model = str(item.get("sppci_model") or "").strip()
                     if maker and maker not in gpu_makers:
                         gpu_makers.append(maker)

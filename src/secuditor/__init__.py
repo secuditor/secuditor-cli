@@ -4,7 +4,7 @@
 
 from importlib import import_module
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 __author__ = "Menahem Levinski"
 __license__ = "MIT"
 
@@ -22,12 +22,14 @@ __all__ = [
     "GatewayDiscovery",
     "InstalledApps",
     "PasswordPolicy",
+    "CredentialIntegrity",
     "SuspiciousProxy",
     "SSLInterception",
     "SystemSettings",
     "FullAudit",
     "WifiSecurity",
     "TrafficFlow",
+    "LanScanner",
 ]
 
 _MODULES = {
@@ -53,6 +55,8 @@ _MODULES = {
     "InstalledAppsAudit": ".installed_apps",
     "PasswordPolicy": ".password_policy",
     "PasswordPolicyAudit": ".password_policy",
+    "CredentialIntegrity": ".credential_integrity",
+    "CredentialIntegrityAudit": ".credential_integrity",
     "SSLInterception": ".ssl_interception",
     "SSLInterceptionAudit": ".ssl_interception",
     "SSLInspection": ".ssl_interception",
@@ -67,6 +71,8 @@ _MODULES = {
     "WifiAuditor": ".wifi_security",
     "TrafficFlow": ".traffic_flow",
     "TrafficFlowAudit": ".traffic_flow",
+    "LanScanner": ".lan_scanner",
+    "LanScannerAudit": ".lan_scanner",
 }
 
 

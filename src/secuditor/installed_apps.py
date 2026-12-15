@@ -224,7 +224,7 @@ class InstalledAppsAudit:
                         if not entry.name.endswith(".app"):
                             continue
 
-                        if not entry.is_dir(follow_symlinks=False):
+                        if not entry.is_dir(follow_symlinks=True):
                             continue
 
                         bundle_path = entry.path

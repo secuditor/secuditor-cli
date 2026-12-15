@@ -16,12 +16,18 @@ _WINDOWS_BUILTIN_COMMANDS = {
     "arp",
     "arp.exe",
     "bthprops.cpl",
+    "cmdkey",
+    "cmdkey.exe",
     "crypt32.dll",
     "dsregcmd",
     "dsregcmd.exe",
     "ipconfig",
     "ipconfig.exe",
+    "iphlpapi.dll",
     "kernel32.dll",
+    "klist",
+    "klist.exe",
+    "lsass.exe",
     "manage-bde",
     "manage-bde.exe",
     "net",
@@ -42,6 +48,8 @@ _WINDOWS_BUILTIN_COMMANDS = {
     "secedit",
     "secedit.exe",
     "shell32.dll",
+    "vaultcmd",
+    "vaultcmd.exe",
     "version.dll",
     "w32tm",
     "w32tm.exe",
@@ -116,7 +124,14 @@ def _safe_subproc_env(extra_env: dict[str, str] | None = None) -> dict[str, str]
     if _IS_WINDOWS:
         env.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
     if "PATH" in env or not _IS_WINDOWS:
-        env["PATH"] = _sanitize_path_env(env.get("PATH"))
+        sanitized = _sanitize_path_env(env.get("PATH"))
+        if not _IS_WINDOWS:
+            parts = [p for p in sanitized.split(os.pathsep) if p]
+            for sbin_dir in ("/usr/sbin", "/sbin"):
+                if sbin_dir not in parts:
+                    parts.append(sbin_dir)
+            sanitized = os.pathsep.join(parts)
+        env["PATH"] = sanitized
     if extra_env:
         env.update(extra_env)
     return env
@@ -424,10 +439,19 @@ def is_shadow_admin_profile() -> bool:
         except (ValueError, TypeError):
             pass
 
-        # Signal 2: Active console session username differs from elevated process username
+        # Signal 2: Active console session username differs from elevated process username.
+        # Guard against multi-session Windows Server RDP/WinRM false positives by requiring
+        # the current process to actually belong to the active console session.
         kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"))
         kernel32.WTSGetActiveConsoleSessionId.argtypes = []
         kernel32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+        kernel32.GetCurrentProcessId.argtypes = []
+        kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+        kernel32.ProcessIdToSessionId.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
 
         wtsapi32 = ctypes.WinDLL(_system_exe("wtsapi32.dll"))
         wtsapi32.WTSQuerySessionInformationW.argtypes = [
@@ -442,7 +466,15 @@ def is_shadow_admin_profile() -> bool:
         wtsapi32.WTSFreeMemory.restype = None
 
         session_id = kernel32.WTSGetActiveConsoleSessionId()
-        if session_id != 0xFFFFFFFF:
+        proc_session_id = wintypes.DWORD(0xFFFFFFFF)
+        same_console_session = bool(
+            session_id != 0xFFFFFFFF
+            and kernel32.ProcessIdToSessionId(
+                kernel32.GetCurrentProcessId(), ctypes.byref(proc_session_id)
+            )
+            and proc_session_id.value == session_id
+        )
+        if same_console_session:
             buf = wintypes.LPWSTR()
             bytes_ret = wintypes.DWORD(0)
             WTS_USER_NAME = 5

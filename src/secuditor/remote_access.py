@@ -1322,23 +1322,64 @@ class RemoteAccessAudit:
 
     @staticmethod
     def _listening_ports_and_addrs():
-        """Return (tcp_port_to_ips, udp_ports) from psutil."""
+        """Return (tcp_port_to_ips, udp_ports) from psutil, with macOS netstat fallback."""
         tcp_map: dict[int, set[str]] = {}
         udp_ports: set[int] = set()
+        tcp_denied = False
+        udp_denied = False
         try:
             for conn in psutil.net_connections(kind="tcp"):
                 if conn.status == psutil.CONN_LISTEN and conn.laddr:
                     tcp_map.setdefault(conn.laddr.port, set()).add(
                         (conn.laddr.ip or "").lower()
                     )
+        except (psutil.AccessDenied, PermissionError):
+            tcp_denied = True
         except Exception:
             pass
         try:
             for conn in psutil.net_connections(kind="udp"):
                 if conn.laddr:
                     udp_ports.add(conn.laddr.port)
+        except (psutil.AccessDenied, PermissionError):
+            udp_denied = True
         except Exception:
             pass
+
+        # On macOS, non-root psutil.net_connections() raises AccessDenied;
+        # fall back to built-in `netstat -an -p tcp/udp`, which works non-root.
+        if platform.system() == "Darwin":
+            if tcp_denied:
+                out = run_command(["netstat", "-an", "-p", "tcp"], timeout=5.0) or ""
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) < 6 or parts[-1].upper() != "LISTEN":
+                        continue
+                    local_tok = parts[3]
+                    if "." not in local_tok:
+                        continue
+                    addr_part, port_str = local_tok.rsplit(".", 1)
+                    if not port_str.isdigit():
+                        continue
+                    ip_norm = (
+                        "0.0.0.0"
+                        if addr_part in ("*", "")
+                        else addr_part.split("%", 1)[0].lower()
+                    )
+                    tcp_map.setdefault(int(port_str), set()).add(ip_norm)
+            if udp_denied:
+                out = run_command(["netstat", "-an", "-p", "udp"], timeout=5.0) or ""
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) < 4 or not parts[0].lower().startswith("udp"):
+                        continue
+                    local_tok = parts[3]
+                    if "." not in local_tok:
+                        continue
+                    _, port_str = local_tok.rsplit(".", 1)
+                    if port_str.isdigit():
+                        udp_ports.add(int(port_str))
+
         return tcp_map, udp_ports
 
     @staticmethod

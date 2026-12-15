@@ -549,7 +549,7 @@ class GatewayDiscoveryAudit:
 
         if vendor == "Unknown" and (ping_reply or device_ip):
             reply = ping_reply if ping_reply is not None else self.ping_device(device_ip)
-            ttl_match = re.search(r"TTL=(\d+)", reply or "", re.IGNORECASE)
+            ttl_match = re.search(r"(?:TTL|hlim)=(\d+)", reply or "", re.IGNORECASE)
             if ttl_match:
                 ttl = int(ttl_match.group(1))
                 if ttl <= 64:

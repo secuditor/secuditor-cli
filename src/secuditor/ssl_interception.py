@@ -7,9 +7,13 @@ import ipaddress
 import os
 import platform
 import re
+import shutil
 import socket
 import ssl
+import tempfile
 from urllib.parse import urlparse
+
+from ._utils import run_command_result
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -316,6 +320,33 @@ class SSLInterceptionAudit:
             return result[0], result[1], result[2]
         return result[0], result[1], None
 
+    @staticmethod
+    def _verify_macos_keychain_trust(der_bytes: bytes, target_host: str) -> bool:
+        """Evaluate certificate trust via macOS Security framework (`security verify-cert`)."""
+        if platform.system() != "Darwin" or not der_bytes or not shutil.which("security"):
+            return False
+        pem_path = None
+        try:
+            pem_data = ssl.DER_cert_to_PEM_cert(der_bytes)
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".pem", encoding="utf-8", delete=False
+            ) as tmp:
+                tmp.write(pem_data)
+                pem_path = tmp.name
+            res = run_command_result(
+                ["security", "verify-cert", "-c", pem_path, "-p", "ssl", "-s", target_host],
+                timeout=5.0,
+            )
+            return res is not None and res[0] == 0
+        except Exception:
+            return False
+        finally:
+            if pem_path:
+                try:
+                    os.unlink(pem_path)
+                except OSError:
+                    pass
+
     def _verify_public_chain(
         self,
         host: str,
@@ -454,6 +485,18 @@ class SSLInterceptionAudit:
                 expected_fingerprint=fingerprint_stage1,
                 proxy=active_proxy,
             )
+
+            # On macOS, Python's OpenSSL context ignores System.keychain; fall back to
+            # Apple's native `security verify-cert` when a non-public CA failed Stage 1.
+            if (
+                not os_trusted
+                and not public_trusted
+                and der
+                and platform.system() == "Darwin"
+                and self._verify_macos_keychain_trust(der, target_host)
+            ):
+                os_trusted = True
+                verify_error = None
 
             cert = x509.load_der_x509_certificate(der)
             issuer = cert.issuer.rfc4514_string()

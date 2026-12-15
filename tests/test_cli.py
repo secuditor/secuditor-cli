@@ -22,6 +22,7 @@ class TestCLI(unittest.TestCase):
             ("-dgm", "dgm"),
             ("-app", "app"),
             ("-pwd", "pwd"),
+            ("-crd", "crd"),
             ("-prx", "prx"),
             ("-ssl", "ssl"),
             ("-com", "com"),
@@ -36,6 +37,7 @@ class TestCLI(unittest.TestCase):
             ("--gateway", "dgm"),
             ("--apps", "app"),
             ("--password", "pwd"),
+            ("--credentials", "crd"),
             ("--proxy", "prx"),
             ("--intercep", "ssl"),
             ("--system", "com"),
@@ -119,6 +121,7 @@ class TestCLI(unittest.TestCase):
                 (".gateway_discovery", "GatewayDiscovery", ""),
                 (".installed_apps", "InstalledApps", ""),
                 (".password_policy", "PasswordPolicy", ""),
+                (".credential_integrity", "CredentialIntegrity", ""),
                 (".ssl_interception", "SSLInterception", ""),
                 (".suspicious_proxy", "SuspiciousProxy", ""),
                 (".system_settings", "SystemSettings", ""),
@@ -144,6 +147,7 @@ class TestCLI(unittest.TestCase):
             ".installed_apps",
             ".domain_settings",
             ".password_policy",
+            ".credential_integrity",
             ".suspicious_proxy",
             ".ssl_interception",
         ]
@@ -156,6 +160,7 @@ class TestCLI(unittest.TestCase):
         self.assertNotIn("summary_report", payload)
         self.assertNotIn("wifi_security", payload)
         self.assertNotIn("traffic_flow", payload)
+        self.assertNotIn("lan_scanner", payload)
 
     def test_main_all_plain_text_prints_summary_report_at_end(self):
         def fake_import(module_name, package=None):
@@ -175,6 +180,7 @@ class TestCLI(unittest.TestCase):
                 (".gateway_discovery", "GatewayDiscovery", ""),
                 (".installed_apps", "InstalledApps", ""),
                 (".password_policy", "PasswordPolicy", ""),
+                (".credential_integrity", "CredentialIntegrity", ""),
                 (".ssl_interception", "SSLInterception", ""),
                 (".suspicious_proxy", "SuspiciousProxy", ""),
                 (".system_settings", "SystemSettings", ""),
@@ -488,6 +494,92 @@ class TestCLI(unittest.TestCase):
         parsed = json.loads(json_out.getvalue())
         self.assertEqual(parsed["flow_count"], 1)
         self.assertEqual(parsed["flows"][0]["process"], "curl")
+
+    def test_lan_standalone_flags_port_shorthand_output_and_trf_lan_non_collision(self):
+        from secuditor.cli import _detect_standalone_tool
+
+        # 1. `-trf -lan` must stay routed to Traffic Flow with LAN direction filter
+        tool, rem = _detect_standalone_tool(["-trf", "-lan", "-t", "2"])
+        self.assertEqual(tool, "trf")
+        self.assertEqual(rem, ["-lan", "-t", "2"])
+
+        # Conflicting standalone tools must be rejected
+        for bad in (["-wif", "-lan"], ["-lan", "-trf"], ["-lan", "-wif"]):
+            t, _ = _detect_standalone_tool(bad)
+            self.assertIsNone(t)
+
+        # 2. `-lan` with subnet, port shorthand, protocol filter, and --json
+        captured_kwargs = []
+
+        class FakeLanScanner:
+            system = "Linux"
+
+            def audit(self, **kwargs):
+                captured_kwargs.append(kwargs)
+                return {
+                    "platform": "Linux",
+                    "interface": "eth0",
+                    "local_ip": "192.168.1.10",
+                    "local_mac": "00:11:22:33:44:55",
+                    "default_gateways": ["192.168.1.1"],
+                    "subnet": kwargs.get("subnet") or "192.168.1.0/24",
+                    "vpn_active": False,
+                    "apipa": False,
+                    "port_scan": kwargs.get("do_port_scan", True),
+                    "protocols": kwargs.get("protocols") or ["TCP", "UDP"],
+                    "ports_scanned": kwargs.get("ports") or [],
+                    "stopped_early": False,
+                    "elapsed_seconds": 0.4,
+                    "device_count": 1,
+                    "devices": [
+                        {
+                            "ip": "192.168.1.1",
+                            "vendor": "Fortinet",
+                            "mac": "00:09:0f:aa:bb:cc",
+                            "alive": True,
+                            "open_ports": [80, 443] if kwargs.get("do_port_scan", True) else [],
+                        }
+                    ],
+                    "warnings": [],
+                }
+
+            @classmethod
+            def format_report(cls, results):
+                return f"LAN count={results['device_count']} port_scan={results['port_scan']}"
+
+        stdout = io.StringIO()
+        with patch("secuditor.cli.import_module") as mock_import:
+            mock_import.return_value.LanScanner = FakeLanScanner
+            with contextlib.redirect_stdout(stdout):
+                rc = main(["-lan", "-sub", "192.168.1.0/24", "-22,80", "-tcp", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_kwargs[-1]["subnet"], "192.168.1.0/24")
+        self.assertEqual(captured_kwargs[-1]["ports"], [22, 80])
+        self.assertEqual(captured_kwargs[-1]["protocols"], ["TCP"])
+        self.assertTrue(captured_kwargs[-1]["do_port_scan"])
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["device_count"], 1)
+
+        # 3. `-lan -host -o <file>` disables port scanning and writes text output
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = os.path.join(tmpdir, "nested", "lan_report.txt")
+            stdout_file = io.StringIO()
+            with patch("secuditor.cli.import_module") as mock_import:
+                mock_import.return_value.LanScanner = FakeLanScanner
+                with contextlib.redirect_stdout(stdout_file):
+                    rc2 = main(["-lan", "-host", "-o", out_file])
+            self.assertEqual(rc2, 0)
+            self.assertFalse(captured_kwargs[-1]["do_port_scan"])
+            with open(out_file, encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn("LAN count=1 port_scan=False", content)
+
+        # 4. Invalid option combinations rejected
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                main(["-lan", "-host", "-80"])
+            with self.assertRaises(SystemExit):
+                main(["-lan", "-all", "-80"])
 
 
 if __name__ == "__main__":

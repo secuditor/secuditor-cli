@@ -211,6 +211,15 @@ class SuspiciousProxyAudit:
             return None
         try:
             conns = psutil.net_connections(kind="inet")
+        except (psutil.AccessDenied, PermissionError):
+            return {
+                "pid": None,
+                "name": "Restricted (Permission Denied)",
+                "path": "",
+                "signature": "Unknown",
+                "signer": "",
+                "restricted": True,
+            }
         except Exception:
             return None
 
@@ -661,6 +670,8 @@ class SuspiciousProxyAudit:
                         msg = f"Unowned/inactive local proxy on port {port}"
                         if msg not in triggers:
                             triggers.append(msg)
+                    elif info.get("restricted"):
+                        pass
                     else:
                         proc_stem = os.path.splitext(
                             (info.get("name") or "").lower()

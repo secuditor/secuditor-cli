@@ -4,10 +4,12 @@ import unittest
 
 import secuditor
 from secuditor import (
+    CredentialIntegrity,
     DomainAudit,
     FullAudit,
     GatewayDiscovery,
     InstalledApps,
+    LanScanner,
     NetworkSettings,
     PasswordPolicy,
     RemoteAccessSettings,
@@ -47,12 +49,14 @@ class TestPackageImports(unittest.TestCase):
             GatewayDiscovery,
             InstalledApps,
             PasswordPolicy,
+            CredentialIntegrity,
             SSLInterception,
             SuspiciousProxy,
             SystemSettings,
             FullAudit,
             WifiSecurity,
             TrafficFlow,
+            LanScanner,
         ]
         self.assertTrue(all(isinstance(cls, type) for cls in classes))
         for cls in classes:

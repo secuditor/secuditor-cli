@@ -30,11 +30,12 @@ _AUDIT_SPECS = {
     "app": (".installed_apps", "InstalledApps", "Installed Applications Audit"),
     "dsa": (".domain_settings", "DomainAudit", "Domain Settings Audit"),
     "pwd": (".password_policy", "PasswordPolicy", "Password Policy Audit"),
+    "crd": (".credential_integrity", "CredentialIntegrity", "Credential Integrity Audit"),
     "prx": (".suspicious_proxy", "SuspiciousProxy", "Suspicious Proxy Audit"),
     "ssl": (".ssl_interception", "SSLInterception", "SSL Interception Audit"),
 }
 
-_ALL_ORDER = ("com", "end", "rem", "smb", "pth", "prc", "net", "dgm", "app", "dsa", "pwd", "prx", "ssl")
+_ALL_ORDER = ("com", "end", "rem", "smb", "pth", "prc", "net", "dgm", "app", "dsa", "pwd", "crd", "prx", "ssl")
 
 
 class FullAudit:
@@ -171,6 +172,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audit password policy",
     )
     group.add_argument(
+        "-crd",
+        "--credentials",
+        dest="audit",
+        action="store_const",
+        const="crd",
+        help="Audit credential integrity (SAM/shadow, LSASS/ptrace, Credential Guard, cached creds)",
+    )
+    group.add_argument(
         "-prx",
         "--proxy",
         dest="audit",
@@ -192,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="audit",
         action="store_const",
         const="all",
-        help="Run all 13 security audits in sequence",
+        help="Run all 14 security audits in sequence",
     )
     group.add_argument(
         "-wif",
@@ -209,6 +218,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_const",
         const="trf",
         help="Run standalone Traffic Flow monitor (use '-trf -h' for options; excluded from -all)",
+    )
+    group.add_argument(
+        "-lan",
+        "--lan",
+        dest="audit",
+        action="store_const",
+        const="lan",
+        help="Run standalone LAN Discovery & Port Scanner (use '-lan -h' for options; excluded from -all)",
     )
 
     return parser
@@ -383,14 +400,84 @@ def build_traffic_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_lan_parser() -> argparse.ArgumentParser:
+    """Build the dedicated argument parser for standalone `secuditor -lan`."""
+    parser = argparse.ArgumentParser(
+        prog="secuditor -lan",
+        description=(
+            "Standalone active LAN Discovery & Port Scanner (excluded from -all). "
+            "Run only on networks you own or are authorized to audit. "
+            "Supports port shorthands like '-80', '-443', or '-22,80,443'."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output discovered devices as JSON",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="Write output to a UTF-8 file instead of stdout",
+    )
+    parser.add_argument(
+        "-all",
+        "--all",
+        dest="all_ports",
+        action="store_true",
+        help="Discover hosts and scan all common TCP/UDP ports (default)",
+    )
+    parser.add_argument(
+        "-host",
+        "--hosts-only",
+        "--no-ports",
+        dest="hosts_only",
+        action="store_true",
+        help="Discover live hosts only (skip per-host port scanning)",
+    )
+    parser.add_argument(
+        "-sub",
+        "--subnet",
+        metavar="CIDR",
+        help="Target IPv4 subnet CIDR to scan (e.g. 192.168.1.0/24; max 512 hosts)",
+    )
+    parser.add_argument(
+        "-p",
+        "--ports",
+        action="append",
+        metavar="PORTS",
+        help="Scan specific comma-separated port(s) 1-65535 (or use shorthand like -80, -22,80,443)",
+    )
+    parser.add_argument(
+        "-tcp",
+        "--tcp",
+        dest="protocols",
+        action="append_const",
+        const="TCP",
+        help="Scan TCP ports only",
+    )
+    parser.add_argument(
+        "-udp",
+        "--udp",
+        dest="protocols",
+        action="append_const",
+        const="UDP",
+        help="Scan UDP ports only",
+    )
+    return parser
+
+
 _PORT_SHORTHAND_RE = re.compile(r"^-(\d+(?:,\d+)*)$")
 
 
-def _normalize_traffic_args(args: Sequence[str]) -> list[str]:
+def _normalize_port_shorthand_args(
+    args: Sequence[str], value_flags: set[str]
+) -> list[str]:
     """Convert numeric port shorthands like `-80` or `-80,443` into `--ports` arguments."""
     normalized: list[str] = []
     skip_next = False
-    value_flags = {"-o", "--output", "-p", "--ports", "-proc", "--process", "-t", "--time"}
     for tok in args:
         if skip_next:
             normalized.append(tok)
@@ -406,6 +493,22 @@ def _normalize_traffic_args(args: Sequence[str]) -> list[str]:
         else:
             normalized.append(tok)
     return normalized
+
+
+def _normalize_traffic_args(args: Sequence[str]) -> list[str]:
+    """Convert numeric port shorthands like `-80` or `-80,443` into `--ports` arguments."""
+    return _normalize_port_shorthand_args(
+        args,
+        {"-o", "--output", "-p", "--ports", "-proc", "--process", "-t", "--time"},
+    )
+
+
+def _normalize_lan_args(args: Sequence[str]) -> list[str]:
+    """Convert numeric port shorthands like `-80` or `-22,80,443` into `--ports` arguments."""
+    return _normalize_port_shorthand_args(
+        args,
+        {"-o", "--output", "-p", "--ports", "-sub", "--subnet"},
+    )
 
 
 def _parse_ports_list(raw_port_args: Sequence[str] | None) -> list[int] | None:
@@ -429,13 +532,16 @@ def _parse_ports_list(raw_port_args: Sequence[str] | None) -> list[int] | None:
 
 
 def _detect_standalone_tool(argv_list: list[str]) -> tuple[str | None, list[str]]:
-    """Detect `-wif`/`--wifi` or `-trf`/`--traffic` and return (tool_key, remaining_args)."""
+    """Detect `-wif`/`--wifi`, `-trf`/`--traffic`, or `-lan`/`--lan` and return (tool_key, remaining_args)."""
     tool_map = {
         "-wif": "wif",
         "--wifi": "wif",
         "-trf": "trf",
         "--traffic": "trf",
+        "-lan": "lan",
+        "--lan": "lan",
     }
+    value_flags = {"-o", "--output", "-proc", "--process", "-sub", "--subnet", "-p", "--ports", "-t", "--time"}
     skip_next = False
     found_idx = None
     found_tool = None
@@ -443,15 +549,19 @@ def _detect_standalone_tool(argv_list: list[str]) -> tuple[str | None, list[str]
         if skip_next:
             skip_next = False
             continue
-        if tok in ("-o", "--output"):
+        if tok in value_flags:
             skip_next = True
             continue
         if tok in tool_map:
+            candidate = tool_map[tok]
             if found_tool is not None:
-                if found_tool != tool_map[tok]:
+                # `-trf -lan` uses `-lan` as a traffic direction filter, not a second tool.
+                if found_tool == "trf" and candidate == "lan":
+                    continue
+                if found_tool != candidate:
                     return None, argv_list
                 continue
-            found_tool = tool_map[tok]
+            found_tool = candidate
             found_idx = idx
     if found_tool is None or found_idx is None:
         return None, argv_list
@@ -973,6 +1083,140 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
     return 0
 
 
+def _run_lan_tool(remaining_args: list[str]) -> int:
+    """Parse and run standalone `secuditor -lan`."""
+    parser = build_lan_parser()
+    normalized = _normalize_lan_args(remaining_args)
+    args = parser.parse_args(normalized)
+
+    if args.hosts_only and (args.ports or args.all_ports or args.protocols):
+        parser.error("cannot combine -host/--hosts-only with port or protocol scan options")
+    if args.all_ports and args.ports:
+        parser.error("cannot combine -all/--all with specific port filters")
+
+    ports = _parse_ports_list(args.ports)
+    do_port_scan = not args.hosts_only
+    protocols = list(dict.fromkeys(args.protocols)) if args.protocols else None
+
+    module = import_module(".lan_scanner", package=__package__)
+    audit_class = getattr(module, "LanScanner")
+    scanner = audit_class()
+    stop_event = threading.Event()
+
+    def _stream_live() -> None:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        try:
+            "–".encode(encoding)
+            dash = "–"
+        except (UnicodeEncodeError, LookupError):
+            dash = "-"
+
+        target = scanner.resolve_scan_target(explicit_subnet=args.subnet)
+        print("\nSecuditor LAN Discovery & Port Scanner")
+        print("=" * 50)
+        print(f"Interface: {target['interface'] or 'N/A'}")
+        print(f"Local MAC: {target['mac'] or 'N/A'}")
+        print(f"Local Adapter IP: {target['local_ip'] or 'N/A'}")
+        if target["gw_ips"]:
+            print(f"Default Gateway(s): {', '.join(target['gw_ips'])}")
+        if target["subnet"] is not None:
+            print(f"Target Subnet: {target['subnet']}")
+        mode_lbl = (
+            f"Discovery + Port Scan ({'/'.join(protocols or ['TCP', 'UDP'])})"
+            if do_port_scan
+            else "Host Discovery Only (no port scan)"
+        )
+        print(f"Scan Mode: {mode_lbl} (Enter or Ctrl+C to stop)")
+        for warn in target["warnings"]:
+            print(f"[!] {warn}")
+
+        if target["subnet"] is None and not target["extra_ips"]:
+            return
+
+        header_line, sep_line = audit_class.format_table_header(dash=dash)
+        print("")
+        print(sep_line)
+        print(header_line)
+        print(sep_line, flush=True)
+
+        seen_ips: set[str] = set()
+
+        def _on_device(dev: dict) -> None:
+            ip = dev.get("ip")
+            if ip in seen_ips:
+                return
+            seen_ips.add(ip)
+            print(audit_class.format_device_row(dev), flush=True)
+
+        try:
+            with _enter_to_stop(stop_event):
+                report = scanner.audit(
+                    subnet=args.subnet,
+                    do_port_scan=do_port_scan,
+                    ports=ports,
+                    protocols=protocols,
+                    on_device=_on_device,
+                    stop_event=stop_event,
+                    resolved_target=target,
+                )
+        except KeyboardInterrupt:
+            stop_event.set()
+            print(sep_line)
+            print("LAN scan stopped.")
+            return
+
+        if not seen_ips:
+            print("No devices discovered.")
+        print(sep_line)
+        if report.get("stopped_early"):
+            print("Scan stopped early by user.")
+        print(
+            f"Found {report.get('device_count', len(seen_ips))} device(s) "
+            f"in {report.get('elapsed_seconds', 0)}s"
+        )
+
+    def _collect_with_interrupt() -> dict:
+        try:
+            with _enter_to_stop(stop_event):
+                return scanner.audit(
+                    subnet=args.subnet,
+                    do_port_scan=do_port_scan,
+                    ports=ports,
+                    protocols=protocols,
+                    stop_event=stop_event,
+                )
+        except KeyboardInterrupt:
+            stop_event.set()
+            return {
+                "platform": getattr(scanner, "system", sys.platform),
+                "stopped_early": True,
+                "device_count": 0,
+                "devices": [],
+                "warnings": ["Scan stopped early by user (Ctrl+C)."],
+            }
+
+    if args.output is not None:
+        output_path = _prepare_output_path(args.output)
+        results = _collect_with_interrupt()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            print_results(
+                "LAN Discovery & Port Scanner",
+                results,
+                as_json=args.json,
+                formatter=audit_class.format_report,
+            )
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(buffer.getvalue())
+        print(f"Report saved to: {output_path}")
+    elif args.json:
+        results = _collect_with_interrupt()
+        print_results("LAN Discovery & Port Scanner", results, as_json=True)
+    else:
+        _stream_live()
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the selected audit or standalone tool command."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
@@ -983,6 +1227,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_wifi_tool(remaining)
         if tool_key == "trf":
             return _run_traffic_tool(remaining)
+        if tool_key == "lan":
+            return _run_lan_tool(remaining)
 
         parser = build_parser()
         args = parser.parse_args(argv_list)

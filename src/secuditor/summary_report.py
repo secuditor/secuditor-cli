@@ -22,6 +22,8 @@ MITRE_MAP = {
     "System Restore": "T1490 (Inhibit Recovery)",
     "Disk Encryption": "T1005 (Offline Data Access)",
     "LAPS Protection": "T1078.003 (Local Admin)",
+    "Credential Guard": "T1003.001 (LSASS Dumping)",
+    "Credential Integrity": "T1003 (Credential Dumping)",
     "Domain Settings": "–",
     "Password Policy": "T1110 (Brute Force)",
     "Bluetooth Component": "T1011.001 (Bluetooth)",
@@ -107,6 +109,7 @@ def _extract_product_and_state(entry: str) -> tuple[str, str]:
 def _resolve_platform(results: dict) -> str:
     for key in (
         "endpoint_security",
+        "credential_integrity",
         "remote_access",
         "domain_settings",
         "password_policy",
@@ -126,6 +129,7 @@ def _resolve_hostname(results: dict) -> str:
     for key in (
         "system_settings",
         "endpoint_security",
+        "credential_integrity",
         "domain_settings",
         "remote_access",
     ):
@@ -165,6 +169,7 @@ def build_summary_report(
     dgm = data.get("gateway_discovery") if isinstance(data.get("gateway_discovery"), dict) else {}
     dsa = data.get("domain_settings") if isinstance(data.get("domain_settings"), dict) else {}
     pwd = data.get("password_policy") if isinstance(data.get("password_policy"), dict) else {}
+    crd = data.get("credential_integrity") if isinstance(data.get("credential_integrity"), dict) else {}
     smb = data.get("shared_folders") if isinstance(data.get("shared_folders"), dict) else {}
     pth = data.get("sensitive_paths") if isinstance(data.get("sensitive_paths"), dict) else {}
     prx = data.get("suspicious_proxy") if isinstance(data.get("suspicious_proxy"), dict) else {}
@@ -329,6 +334,15 @@ def build_summary_report(
             rows.append(_row("Boot Security Layer", "N/A", "UEFI Secure Boot", "N/A"))
 
     # 8. System Restore / Snapshots / Time Machine
+    sys_sec = data.get("system_settings") if isinstance(data.get("system_settings"), dict) else {}
+    sys_os_name = str((sys_sec.get("system") or {}).get("os_name") or "").lower()
+    role_val_global = str((dsa.get("domain_role") or {}).get("value") or "").lower()
+    on_win_server = (
+        ("server" in sys_os_name)
+        or ("server" in role_val_global)
+        or ("domain controller" in role_val_global)
+        or (sys.platform == "win32" and is_windows_server())
+    )
     if end_checks:
         for key, ref_name in (
             ("System Restore", "Restore Point"),
@@ -339,7 +353,9 @@ def build_summary_report(
                 sr = str(end_checks.get(key) or "Unknown").lower()
                 if sr.startswith(("enabled", "available", "configured")):
                     rows.append(_row("System Restore", "Operates", ref_name, "Pass"))
-                elif key == "System Restore" and is_win and is_windows_server():
+                elif key == "System Restore" and is_win and (
+                    "windows server" in sr or on_win_server
+                ):
                     rows.append(_row("System Restore", "N/A", "Windows Server", "N/A"))
                 elif sr.startswith(("disabled", "not detected")):
                     rows.append(_row("System Restore", "Inactive", ref_name, "Fail"))
@@ -372,13 +388,55 @@ def build_summary_report(
             isinstance(p, dict) and p.get("configured") is True for p in laps_vals
         )
         role_val = str((dsa.get("domain_role") or {}).get("value") or "").lower()
-        on_dc = ("domain controller" in role_val) or is_domain_controller()
+        on_dc = ("domain controller" in role_val) or (
+            sys.platform == "win32" and is_domain_controller()
+        )
         if configured:
             rows.append(_row("LAPS Protection", "Enforced", "Enterprise Related", "Pass"))
         elif on_dc:
             rows.append(_row("LAPS Protection", "N/A", "Domain Controller", "N/A"))
         else:
             rows.append(_row("LAPS Protection", "Inactive", "Enterprise Related", "Fail"))
+
+    # 10b. Credential Guard & Credential Integrity (-crd)
+    if crd and "error" not in crd:
+        crd_checks = crd.get("checks") if isinstance(crd.get("checks"), dict) else {}
+        crd_summary = crd.get("summary") if isinstance(crd.get("summary"), dict) else {}
+        crd_overall = str(crd_summary.get("status") or "Unknown")
+
+        if is_win:
+            cg = str(crd_checks.get("Credential Guard") or "Unknown")
+            cg_l = cg.lower()
+            if cg_l == "enabled":
+                rows.append(_row("Credential Guard", "Enforced", "Enterprise Related", "Pass"))
+            elif "domain controller" in cg_l:
+                rows.append(_row("Credential Guard", "N/A", "Domain Controller", "N/A"))
+            elif "not supported" in cg_l:
+                rows.append(_row("Credential Guard", "N/A", "Enterprise Related", "N/A"))
+            elif cg_l.startswith("disabled"):
+                rows.append(_row("Credential Guard", "Inactive", "Enterprise Related", "Fail"))
+            else:
+                rows.append(_row("Credential Guard", "Unknown", "Enterprise Related", "N/A"))
+
+            lsa_ppl = str(crd_checks.get("LSA Protection (RunAsPPL)") or "").lower()
+            if crd_overall == "At Risk":
+                rows.append(_row("Credential Integrity", "Exposed", "LSASS & Hives", "Fail"))
+            elif lsa_ppl.startswith("enabled") and crd_overall in ("Protected", "Moderate"):
+                rows.append(_row("Credential Integrity", "Enforced", "LSASS & Hives", "Pass"))
+            elif crd_overall in ("Protected", "Moderate"):
+                rows.append(_row("Credential Integrity", "Moderate", "LSASS & Hives", "Pass"))
+            else:
+                rows.append(_row("Credential Integrity", "Unknown", "LSASS & Hives", "N/A"))
+        else:
+            ref_lbl = "Keychain & SIP" if is_mac else "Shadow & ptrace"
+            if crd_overall == "At Risk":
+                rows.append(_row("Credential Integrity", "Exposed", ref_lbl, "Fail"))
+            elif crd_overall == "Protected":
+                rows.append(_row("Credential Integrity", "Enforced", ref_lbl, "Pass"))
+            elif crd_overall == "Moderate":
+                rows.append(_row("Credential Integrity", "Moderate", ref_lbl, "Pass"))
+            else:
+                rows.append(_row("Credential Integrity", "Unknown", ref_lbl, "N/A"))
 
     # 11. Domain Settings
     aff_label = "Workgroup (Local)" if is_win else "Local (Standalone)"

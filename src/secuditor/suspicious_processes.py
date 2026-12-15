@@ -217,6 +217,7 @@ class SuspiciousProcessesAudit:
         "/lib",
         "/System/Library",
         "/System/Applications",
+        "/System/Volumes/Preboot/Cryptexes",
     )
 
     _POSIX_APP_PREFIXES = (
@@ -225,6 +226,7 @@ class SuspiciousProcessesAudit:
         "/usr/local/bin",
         "/snap",
         "/flatpak",
+        "/var/lib/flatpak",
     )
 
     _WINDOWS_SUSPICIOUS_LOCATIONS = (
@@ -1522,14 +1524,21 @@ class SuspiciousProcessesAudit:
 
     @staticmethod
     def _macos_has_quarantine(path: str) -> bool:
+        """Check whether a macOS binary carries com.apple.quarantine extended attribute."""
         getxattr = getattr(os, "getxattr", None)
-        if not callable(getxattr):
-            return False
-        try:
-            val = getxattr(path, "com.apple.quarantine")
-            return bool(val)
-        except OSError:
-            return False
+        if callable(getxattr):
+            try:
+                return bool(getxattr(path, "com.apple.quarantine"))
+            except OSError:
+                return False
+        if shutil.which("xattr"):
+            res = run_command_result(
+                ["xattr", "-p", "com.apple.quarantine", path],
+                timeout=2.0,
+            )
+            if res is not None and res[0] == 0 and bool((res[1] or "").strip()):
+                return True
+        return False
 
     def _is_process_elevated(self, proc) -> bool | None:
         if self.system == "Windows":

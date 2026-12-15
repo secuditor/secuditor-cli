@@ -1486,19 +1486,34 @@ class SecuritySettingsAudit:
 
         # 1. Mandatory Access Control (AppArmor / SELinux)
         try:
+            aa_enabled = False
             if os.path.isfile("/sys/module/apparmor/parameters/enabled"):
                 with open(
                     "/sys/module/apparmor/parameters/enabled",
                     encoding="utf-8",
                 ) as f:
                     aa = f.read().strip().upper()
+                aa_enabled = aa == "Y"
                 result["Mandatory Access Control"] = (
                     "AppArmor (Enabled)"
-                    if aa == "Y"
+                    if aa_enabled
                     else "AppArmor (Disabled)"
                 )
-            elif shutil.which("getenforce"):
-                se = self._run(["getenforce"])
+
+            if not aa_enabled:
+                se = None
+                getenforce_bin = shutil.which("getenforce") or (
+                    "/usr/sbin/getenforce" if os.path.isfile("/usr/sbin/getenforce") else None
+                )
+                if getenforce_bin:
+                    se = self._run([getenforce_bin])
+                elif os.path.isfile("/sys/fs/selinux/enforce"):
+                    with open("/sys/fs/selinux/enforce", encoding="utf-8") as f:
+                        val = f.read().strip()
+                    if val == "1":
+                        se = "Enforcing"
+                    elif val == "0":
+                        se = "Permissive"
                 if se:
                     result["Mandatory Access Control"] = f"SELinux ({se})"
         except OSError:
@@ -1773,10 +1788,12 @@ class SecuritySettingsAudit:
         out = self._run(["csrutil", "status"])
         if out:
             lower = out.lower()
-            if "enabled" in lower:
-                result["System Integrity Protection"] = "Enabled"
-            elif "disabled" in lower:
+            # Check "disabled" first so partial/custom SIP ("enabled (Custom Configuration)"
+            # with individual disabled flags) does not falsely report full protection.
+            if "disabled" in lower:
                 result["System Integrity Protection"] = "Disabled"
+            elif "enabled" in lower:
+                result["System Integrity Protection"] = "Enabled"
 
         # 3. Endpoint Protection (XProtect + running EDR daemons)
         edr = set()
@@ -1805,18 +1822,32 @@ class SecuritySettingsAudit:
             elif "disabled" in lower:
                 result["Host-based Firewall"] = "Application Firewall (Off)"
 
-        # 5. Auto Screen Lock
-        out = self._run([
-            "defaults",
-            "-currentHost",
-            "read",
-            "com.apple.screensaver",
-            "askForPassword",
-        ])
-        if out in ("1", "0"):
-            result["Auto Screen Lock"] = (
-                "Enabled" if out == "1" else "Disabled"
-            )
+        # 5. Auto Screen Lock (modern macOS 13+ uses sysadminctl; legacy uses com.apple.screensaver)
+        sl_res = run_command_result(
+            ["sysadminctl", "-screenLock", "status"], timeout=self.timeout
+        )
+        if sl_res is not None:
+            sl_combined = f"{sl_res[1]}\n{sl_res[2]}".lower()
+            if "screenlock is off" in sl_combined:
+                result["Auto Screen Lock"] = "Disabled"
+            elif (
+                "screenlock is immediate" in sl_combined
+                or "screenlock delay is" in sl_combined
+            ):
+                result["Auto Screen Lock"] = "Enabled"
+
+        if result["Auto Screen Lock"] == "Unknown":
+            out = self._run([
+                "defaults",
+                "-currentHost",
+                "read",
+                "com.apple.screensaver",
+                "askForPassword",
+            ])
+            if out in ("1", "0"):
+                result["Auto Screen Lock"] = (
+                    "Enabled" if out == "1" else "Disabled"
+                )
 
         # 6. FileVault Disk Encryption
         out = self._run(["fdesetup", "status"])

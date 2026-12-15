@@ -723,8 +723,46 @@ class SensitivePathsAudit:
     def _inspect_posix_permissions(path):
         """Inspect POSIX mode bits on Linux/macOS."""
         try:
-            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            st = os.lstat(path)
+            mode = stat.S_IMODE(st.st_mode)
             oct_str = oct(mode)
+            st_uid = getattr(st, "st_uid", None)
+            norm_path = path.replace("\\", "/")
+
+            # Standard root-owned system credential files (/etc/shadow, /etc/gshadow,
+            # /etc/sudoers) are commonly 0640 (root:shadow) or 0440 (root:root / root:wheel).
+            if (
+                norm_path in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers")
+                and st_uid == 0
+                and not (mode & (stat.S_IWGRP | stat.S_IRWXO))
+            ):
+                return "private", "Protected"
+
+            # Check whether an ancestor directory (such as ~/Library on macOS, 0700 owned
+            # by the same user) prevents other users from traversing to the file.
+            # Keep /.ssh/ strict because OpenSSH rejects loose key file modes directly.
+            if (
+                st_uid is not None
+                and "/.ssh/" not in norm_path.lower()
+                and (mode & (stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH))
+            ):
+                cur = os.path.dirname(path)
+                for _ in range(3):
+                    if not cur or cur == os.path.dirname(cur):
+                        break
+                    try:
+                        pst = os.lstat(cur)
+                        pst_uid = getattr(pst, "st_uid", None)
+                        if (
+                            stat.S_ISDIR(pst.st_mode)
+                            and pst_uid == st_uid
+                            and not (stat.S_IMODE(pst.st_mode) & (stat.S_IRWXG | stat.S_IRWXO))
+                        ):
+                            return "private", f"Private (parent-restricted, {oct_str})"
+                    except OSError:
+                        break
+                    cur = os.path.dirname(cur)
+
             if mode & stat.S_IWOTH:
                 return "exposed", f"Exposed: World-writable ({oct_str})"
             if mode & stat.S_IROTH:

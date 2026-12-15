@@ -863,6 +863,8 @@ class TrafficFlowAudit:
                         "Connection enumeration was restricted; elevated privileges may be required."
                     )
                     access_denied_warned = True
+                if self.system == "Darwin":
+                    break
                 connections = []
 
             listening_ports = {

@@ -920,6 +920,11 @@ class DomainSettingsAudit:
                         return "LDAP"
                     if "nis" in tokens or "nisplus" in tokens:
                         return "NIS"
+                    # Fedora/RHEL include "sss" in nsswitch.conf by default even on standalone
+                    # hosts; only treat "sss" as active SSSD when the world-accessible NSS pipe
+                    # exists (covers hardened hosts where /etc/sssd is 0700 for non-root).
+                    if "sss" in tokens and os.path.exists("/var/lib/sss/pipes/nss"):
+                        return "SSSD"
         except OSError:
             pass
         return None

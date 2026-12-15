@@ -37,9 +37,10 @@ Run a single audit module or `-all` / `--audit` to run the full suite:
 | `-app` | `--apps` | Installed applications inventory |
 | `-dsa` | `--domain` | Domain affiliation, users, LAPS, NTLM, and NTP |
 | `-pwd` | `--password` | Password policy, lockout settings, and PIN/biometrics |
+| `-crd` | `--credentials` | Credential integrity (SAM/shadow ACLs, LSASS/ptrace, Credential Guard, cached creds) |
 | `-prx` | `--proxy` | System/environment proxy settings, PAC scripts, and local proxy listeners |
 | `-ssl` | `--intercep` | SSL/TLS interception and certificate trust inspection |
-| `-all` | `--audit` | Run all 13 audits in sequence |
+| `-all` | `--audit` | Run all 14 audits in sequence |
 
 ### Options
 
@@ -51,7 +52,7 @@ Run a single audit module or `-all` / `--audit` to run the full suite:
 | `-h` / `--help` | Show CLI usage help, available audit flags, and options, then exit |
 
 - Plain-text `secuditor -all` prints each audit section followed by a **Summary Report** table with Pass / Fail / N/A counts and MITRE ATT&CK references.
-- JSON `secuditor -all --json` outputs a single JSON object containing all 13 audit module results keyed by module name.
+- JSON `secuditor -all --json` outputs a single JSON object containing all 14 audit module results keyed by module name.
 
 ### Examples
 
@@ -71,7 +72,7 @@ secuditor --help
 
 ## Standalone Tools
 
-The following independent modules are included in `secuditor` for focused diagnostics and live monitoring. They are **not** executed during `secuditor -all` and have their own dedicated sub-flags (`secuditor -wif -h` / `secuditor -trf -h`). All support `--json` and `-o <PATH>`.
+The following independent modules are included in `secuditor` for focused diagnostics and live monitoring. They are **not** executed during `secuditor -all` and have their own dedicated sub-flags (`secuditor -wif -h`, `secuditor -trf -h`, `secuditor -lan -h`). All support `--json` and `-o <PATH>`.
 
 ### Wi-Fi Security Analyzer (`-wif` / `--wifi`)
 
@@ -115,6 +116,25 @@ secuditor -trf -all -live
 secuditor -trf -proc python --json -o py_traffic.json
 ```
 
+### LAN Discovery & Port Scanner (`-lan` / `--lan`)
+
+Cross-platform local-network host discovery and TCP/UDP port scanner across Windows, Linux, and macOS with offline OUI vendor resolution, ARP/neighbor harvesting, VPN/APIPA awareness, and automatic subnet clamping (max 512 hosts). **Active network scanner — run only on networks you own or are authorized to audit.**
+
+| Sub-Flag | Long&nbsp;Flag&nbsp;Alias | Description |
+| --- | --- | --- |
+| `-all` | `--all` | Discover hosts and scan all common TCP/UDP ports *(default)* |
+| `-host` | `--hosts-only` / `--no-ports` | Discover live hosts only (skip per-host port scanning) |
+| `-sub CIDR` | `--subnet CIDR` | Target a specific IPv4 subnet (e.g. `192.168.1.0/24`; max 512 hosts) |
+| `-80`, `-22,80,443` | `-p`, `--ports` | Scan specific port(s) (`1–65535`) using shorthand or `-p` |
+| `-tcp` / `-udp` | `--tcp` / `--udp` | Restrict port scanning to TCP only or UDP only |
+
+```bash
+secuditor -lan
+secuditor -lan -host
+secuditor -lan -sub 192.168.1.0/24 -22,80,443 -tcp
+secuditor -lan --json -o lan_devices.json
+```
+
 ## Python Library Usage
 
 Audit classes are lazily loaded from `secuditor` and expose an `.audit()` method returning a structured dictionary:
@@ -132,11 +152,13 @@ from secuditor import (
     InstalledApps,
     DomainAudit,
     PasswordPolicy,
+    CredentialIntegrity,
     SuspiciousProxy,
     SSLInterception,
     FullAudit,
     WifiSecurity,
     TrafficFlow,
+    LanScanner,
 )
 
 report = DomainAudit().audit()
@@ -147,6 +169,7 @@ print(list(full_report.keys()))
 
 wifi_ssids = WifiSecurity().audit(view="ssid")
 flows = TrafficFlow().audit(ports=[80, 443], duration=5)
+lan_hosts = LanScanner().audit(do_port_scan=False)
 ```
 
 ## 📁 Project Structure
@@ -173,10 +196,12 @@ secuditor-cli/                        # Main repository root
 │       ├── installed_apps.py         # Installed applications inventory
 │       ├── domain_settings.py        # Domain/workgroup affiliation, users, LAPS & NTLM
 │       ├── password_policy.py        # Password policy, lockout & PIN/biometrics
+│       ├── credential_integrity.py   # Credential store ACLs, LSASS/ptrace & cached creds
 │       ├── suspicious_proxy.py       # System/WinHTTP/env proxies, PAC & local listeners
 │       ├── ssl_interception.py       # Two-stage TLS certificate & interception inspection
 │       ├── wifi_security.py          # Standalone Wi-Fi Security Analyzer (-wif)
-│       └── traffic_flow.py           # Standalone hybrid ETW/psutil Traffic Flow monitor (-trf)
+│       ├── traffic_flow.py           # Standalone hybrid ETW/psutil Traffic Flow monitor (-trf)
+│       └── lan_scanner.py            # Standalone LAN Discovery & Port Scanner (-lan)
 │
 ├── tests/                            # Offline mocked unit test suite
 │   ├── test_audits.py                # Cross-platform audit & summary report tests
@@ -192,7 +217,8 @@ secuditor-cli/                        # Main repository root
 
 ## Notes
 
-- All checks are strictly read-only and do not modify system, registry, or policy configuration.
+- All core audit modules (including `-all`), `-wif`, and `-trf` are strictly read-only and never modify system, registry, or policy configuration.
+- Standalone `-lan` performs active local-network host/port probing and is excluded from `-all`; run it only on networks you own or are authorized to audit.
 - Certain checks (such as `secedit` policy export, BitLocker, LAPS, ACLs, or protected process inspection on Windows, and root-owned configs, firewall rules, or PAM policies on Linux/macOS) may require elevated privileges and report `unknown` or `unavailable` otherwise.
 - Supported on Windows, Linux, and macOS with Python 3.10+.
 
