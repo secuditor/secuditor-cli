@@ -210,6 +210,7 @@ secuditor-cli/                        # Main repository root
 │
 ├── CONTRIBUTING.md                   # Contribution guidelines
 ├── LICENSE                           # MIT License
+├── PRIVACY.md                        # Privacy policy
 ├── pyproject.toml                    # Package metadata, dependencies & build config
 ├── README.md                         # Project overview & usage guide
 └── SECURITY.md                       # Security policy & vulnerability reporting
@@ -225,6 +226,11 @@ secuditor-cli/                        # Main repository root
 ## License
 
 MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/main/LICENSE) for details.
+
+## Policies
+
+- [Privacy Policy](https://github.com/secuditor/secuditor-cli/blob/main/PRIVACY.md)
+- [Security Policy](https://github.com/secuditor/secuditor-cli/blob/main/SECURITY.md)
 
 ## Info
 
