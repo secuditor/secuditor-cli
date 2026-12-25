@@ -9,12 +9,12 @@
 <br>
 
 <div align="center">
-<a href="#installation"><b>Installation</b></a> &nbsp; ✦ &nbsp;
-<a href="#cli-usage"><b>CLI Usage</b></a> &nbsp; ✦ &nbsp;
-<a href="#standalone-tools"><b>Standalone Tools</b></a> &nbsp; ✦ &nbsp;
-<a href="#python-library-usage"><b>Python API</b></a> &nbsp; ✦ &nbsp;
-<a href="#-project-structure"><b>Project Structure</b></a> &nbsp; ✦ &nbsp;
-<a href="#policies--docs"><b>Policies &amp; Docs</b></a>
+  <a href="#installation"><kbd>&nbsp;⬇ Installation&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#cli-usage"><kbd>&nbsp;CLI Usage&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#standalone-tools"><kbd>&nbsp;Standalone Tools&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#python-library-usage"><kbd>&nbsp;Python API&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#-project-structure"><kbd>&nbsp;Project Structure&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#policies--docs"><kbd>&nbsp;Policies &amp; Docs&nbsp;</kbd></a>
 </div>
 
 ---
