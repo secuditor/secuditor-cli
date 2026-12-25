@@ -31,6 +31,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
+            build-essential \
             dpkg-dev \
             debhelper \
             dh-python \

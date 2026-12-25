@@ -1159,10 +1159,11 @@ class TestGatewayDiscoveryAudit(unittest.TestCase):
             audit.lookup_vendor("00:00:0C:AA:BB:CC", fingerprint_text="Cisco ASA"),
             "Cisco Systems (Firewall)",
         )
-        self.assertEqual(
-            audit.lookup_vendor("00:11:22:33:44:55", ping_reply="Reply from 192.168.1.1: bytes=32 time=1ms TTL=64"),
-            "Likely Linux/Unix device",
-        )
+        with patch.object(audit, "_lookup_system_oui", return_value=None):
+            self.assertEqual(
+                audit.lookup_vendor("00:11:22:33:44:55", ping_reply="Reply from 192.168.1.1: bytes=32 time=1ms TTL=64"),
+                "Likely Linux/Unix device",
+            )
 
     def test_detect_gateway_device_offline_mocked(self):
         audit = GatewayDiscovery()
@@ -1364,7 +1365,22 @@ class TestSuspiciousProcessesAudit(unittest.TestCase):
                 "_windows_file_attrs_and_drive",
                 return_value=(False, False, "C:", False),
             ),
-            patch.object(audit, "_windows_motw_zone", return_value="3"),
+            patch.object(
+                audit,
+                "_windows_motw_zone",
+                side_effect=lambda p: "3" if "svch0st" in str(p).lower() else None,
+            ),
+            patch("os.stat", return_value=None),
+            patch.object(
+                audit,
+                "_path_matches_prefixes",
+                side_effect=lambda p, prefs: bool(p)
+                and any(
+                    str(p).lower().startswith(str(pref).lower().rstrip("\\") + "\\")
+                    or str(p).lower() == str(pref).lower()
+                    for pref in prefs
+                ),
+            ),
             patch.object(
                 audit,
                 "_batch_verify_signatures",
@@ -1372,7 +1388,11 @@ class TestSuspiciousProcessesAudit(unittest.TestCase):
                     os.path.normcase(r"C:\Users\alice\Downloads\svch0st.exe"): (
                         "NotSigned",
                         "",
-                    )
+                    ),
+                    os.path.normcase(r"C:\Windows\System32\notepad.exe"): (
+                        "Valid",
+                        "Microsoft Windows",
+                    ),
                 },
             ),
             patch.object(audit, "_is_process_elevated", return_value=False),
@@ -3477,13 +3497,14 @@ class TestV251LiteParityUpgrades(unittest.TestCase):
         clean_der = TestSSLInterceptionAudit._build_test_der("Google Trust Services", "*.google.com")
         fiddler_root = {"label": "DO_NOT_TRUST_FiddlerRoot"}
         with (
+            patch("platform.system", return_value="Windows"),
             patch.object(
                 audit,
                 "_audit_hkcu_root_store",
                 return_value=([fiddler_root], [fiddler_root], {"do_not_trust_fiddlerroot"}),
             ),
             patch.object(audit, "_get_configured_https_proxy", return_value=(None, False)),
-            patch.object(audit, "_fetch_peer_cert", return_value=(clean_der, "TLSv1.3", "142.250.1.1", "TLS_AES_256_GCM_SHA384")),
+            patch.object(audit, "_fetch_peer_cert", return_value=(clean_der, "TLSv1.3", "TLS_AES_256_GCM_SHA384", "142.250.1.1")),
             patch.object(audit, "_verify_public_chain", return_value=True),
         ):
             hkcu_res = audit.audit("www.google.com", 443)
@@ -3495,13 +3516,14 @@ class TestV251LiteParityUpgrades(unittest.TestCase):
         # 6. Issuer in HKCU blocks Likely Legitimate downgrade even for known vendor name
         z_der = TestSSLInterceptionAudit._build_test_der("Zscaler", "www.google.com")
         with (
+            patch("platform.system", return_value="Windows"),
             patch.object(
                 audit,
                 "_audit_hkcu_root_store",
                 return_value=([{"label": "Zscaler"}], [], {"zscaler"}),
             ),
             patch.object(audit, "_get_configured_https_proxy", return_value=(None, False)),
-            patch.object(audit, "_fetch_peer_cert", return_value=(z_der, "TLSv1.3", "10.0.0.1", "TLS_AES_256_GCM_SHA384")),
+            patch.object(audit, "_fetch_peer_cert", return_value=(z_der, "TLSv1.3", "TLS_AES_256_GCM_SHA384", "10.0.0.1")),
             patch.object(audit, "_verify_public_chain", return_value=False),
         ):
             z_res = audit.audit("www.google.com", 443)
