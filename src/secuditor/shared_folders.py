@@ -219,7 +219,7 @@ class SharedFoldersAudit:
                         m |= FILE_GENERIC_WRITE
                     if m & GENERIC_EXECUTE:
                         m |= FILE_GENERIC_EXECUTE
-                    return m
+                    return m & ~0xF0000000
 
                 denied_masks: dict[str, int] = {}
                 allow_types = {

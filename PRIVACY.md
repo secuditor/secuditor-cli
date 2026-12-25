@@ -20,6 +20,6 @@ During security audits, **Secuditor CLI** may access locally available technical
 
 Most checks in **Secuditor CLI** operate entirely offline. Certain network diagnostic modules initiate limited outbound connections when you run them (or when running `-all` / `--audit`):
 - **Gateway Discovery (`-dgm` / `--gateway`)**: Performs an optional HTTPS lookup to `https://api.ipify.org` to determine your external IP address for NAT detection.
-- **SSL/TLS Interception (`-ssl` / `--intercep`)**: Initiates a TLS handshake (defaulting to `www.google.com:443`, or a custom target host) to inspect the presented certificate chain against the OS trust store and public WebPKI roots.
+- **SSL/TLS Interception (`-ssl` / `--intercep`)**: Initiates TLS handshakes (by default probing `www.google.com`, `www.microsoft.com`, and `www.cloudflare.com` on port `443`, or a custom target host) to inspect presented certificate chains against the OS trust store and public WebPKI roots.
 
 When these checks are performed, the contacted third-party services may receive your public IP address and standard technical metadata normally transmitted as part of an Internet connection. Secuditor does not control the privacy practices or data-handling policies of third-party service providers.

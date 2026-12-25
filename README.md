@@ -208,6 +208,7 @@ secuditor-cli/                        # Main repository root
 │   ├── test_cli.py                   # CLI flags, output & JSON/text formatting tests
 │   └── test_imports.py               # Public API & version consistency tests
 │
+├── CHANGELOG.md                      # Release history
 ├── CONTRIBUTING.md                   # Contribution guidelines
 ├── LICENSE                           # MIT License
 ├── PRIVACY.md                        # Privacy policy
@@ -227,8 +228,9 @@ secuditor-cli/                        # Main repository root
 
 MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/main/LICENSE) for details.
 
-## Policies
+## Policies & Docs
 
+- [Changelog](https://github.com/secuditor/secuditor-cli/blob/main/CHANGELOG.md)
 - [Privacy Policy](https://github.com/secuditor/secuditor-cli/blob/main/PRIVACY.md)
 - [Security Policy](https://github.com/secuditor/secuditor-cli/blob/main/SECURITY.md)
 

@@ -52,7 +52,7 @@ class SuspiciousProcessesAudit:
         "reg save", "reg export", "vssadmin delete", "wbadmin delete",
         "bcdedit /set", "wevtutil cl", "certreq", "pcalua", "odbcconf",
         "forfiles", "scrobj.dll", "invoke-restmethod", "start-bitstransfer",
-        "webclient", "net.webclient", "system.net.webclient",
+        "webclient",
         "set-executionpolicy", "msbuild", "cmstp", "regasm", "regsvcs",
         "cscript", "wscript",
     )
@@ -231,7 +231,6 @@ class SuspiciousProcessesAudit:
 
     _WINDOWS_SUSPICIOUS_LOCATIONS = (
         "\\appdata\\roaming\\",
-        "\\appdata\\local\\temp\\",
         "\\temp\\",
         "\\downloads\\",
         "\\desktop\\",
@@ -244,7 +243,6 @@ class SuspiciousProcessesAudit:
         "\\appdata\\local\\microsoft\\windows\\inetcache\\",
         "\\appdata\\local\\microsoft\\windows\\iedownloads\\",
         "\\appdata\\local\\packages\\",
-        "\\windows\\temp\\",
         "\\windows\\tracing\\",
         "\\windows\\debug\\",
         "\\windows\\fonts\\",
@@ -383,9 +381,17 @@ class SuspiciousProcessesAudit:
         except ValueError:
             return True
 
+    _CMD_URL_SECRET_RE = re.compile(
+        r"(?i)([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@\"']+:)[^\s/\"']+(?=@[^\s/\"']+)"
+    )
+
     _CMD_SECRET_RE = re.compile(
-        r"(?i)((?:--?|/)(?:password|passwd|pwd|pass|token|api[-_]?key|secret|auth)"
-        r"\s*(?:=|:|\s+)\s*|authorization:\s*bearer\s+)(?:\"[^\"]*\"|'[^']*'|\S+)"
+        r"(?i)"
+        r"((?:--?|/)(?:password|passwd|pwd|pass|pw|token|api[-_]?key|secret|auth)(?:\s*[=:]\s*|\s+)"
+        r"|(?:^|[\s;|&])(?:password|passwd|pwd|api[-_]?key|secret|access[-_]?token|auth[-_]?token)\s*=\s*"
+        r"|authorization:\s*(?:bearer|basic|token)\s+"
+        r"|(?:--user|-u)\s+[^\s:\"']+:"
+        r")(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
     )
 
     @classmethod
@@ -396,7 +402,8 @@ class SuspiciousProcessesAudit:
         collapsed = re.sub(r"\s+", " ", str(raw_cmdline)).strip()
         if not collapsed:
             return ""
-        sanitized = cls._CMD_SECRET_RE.sub(r"\1[REDACTED]", collapsed)
+        sanitized = cls._CMD_URL_SECRET_RE.sub(r"\1[REDACTED]", collapsed)
+        sanitized = cls._CMD_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
         if len(sanitized) > max_len:
             return sanitized[: max_len - 3].rstrip() + "..."
         return sanitized

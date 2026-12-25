@@ -225,7 +225,6 @@ class SensitivePathsAudit:
         r"{sysdrive}Windows\NTDS\*.log",
         r"{sysdrive}Windows\NTDS\*.edb",
         r"{sysdrive}Windows\SYSVOL",
-        r"{sysdrive}Windows\SYSVOL\domain\Policies",
         r"{sysdrive}Windows\Panther\Unattend.xml",
         r"{sysdrive}Windows\Panther\sysprep.xml",
         r"{drive}Users\*\AppData\Roaming\FileZilla\sitemanager.xml",
@@ -677,11 +676,13 @@ class SensitivePathsAudit:
 
     @staticmethod
     def _ace_data_bits(raw_mask):
-        """Extract file read/write/append data access bits from a Win32 ACCESS_MASK."""
+        """Extract file read/write/append/ACL-takeover access bits from a Win32 ACCESS_MASK."""
         m = int(raw_mask) & 0xFFFFFFFF
-        bits = m & 0x00000007  # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4)
+        # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4) |
+        # WRITE_DAC(0x40000) | WRITE_OWNER(0x80000)
+        bits = m & 0x000C0007
         if m & 0x10000000:     # GENERIC_ALL
-            bits |= 0x00000007
+            bits |= 0x000C0007
         if m & 0x80000000:     # GENERIC_READ
             bits |= 0x00000001
         if m & 0x40000000:     # GENERIC_WRITE
@@ -696,28 +697,31 @@ class SensitivePathsAudit:
         base_l = os.path.basename(path).lower()
         try:
             file_size = os.path.getsize(path)
-            with open(path, "rb") as fp:
-                head = fp.read(262144)
-                tail = b""
-                if file_size > 262144:
-                    fp.seek(max(0, file_size - 65536))
-                    tail = fp.read(65536)
-            sample = (head + b"\n" + tail).upper()
-            if b"PRIVATE KEY" in sample:
+            if file_size > 16 * 1024 * 1024:
                 return False
-            if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
-                return True
-            if (
-                b"BEGIN CERTIFICATE" in sample
-                or b"BEGIN TRUSTED CERTIFICATE" in sample
-                or b"BEGIN X509 CERTIFICATE" in sample
-                or b"BEGIN PUBLIC KEY" in sample
-                or b"BEGIN RSA PUBLIC KEY" in sample
-            ):
-                return True
+            saw_public_marker = base_l in cls._PUBLIC_CERT_BUNDLE_NAMES
+            public_markers = (
+                b"BEGIN CERTIFICATE",
+                b"BEGIN TRUSTED CERTIFICATE",
+                b"BEGIN X509 CERTIFICATE",
+                b"BEGIN PUBLIC KEY",
+                b"BEGIN RSA PUBLIC KEY",
+            )
+            overlap = b""
+            with open(path, "rb") as fp:
+                while True:
+                    chunk = fp.read(262144)
+                    if not chunk:
+                        break
+                    window = (overlap + chunk).upper()
+                    if b"PRIVATE KEY" in window:
+                        return False
+                    if not saw_public_marker and any(m in window for m in public_markers):
+                        saw_public_marker = True
+                    overlap = chunk[-64:]
+            return saw_public_marker
         except (PermissionError, FileNotFoundError, OSError):
             return False
-        return False
 
     @staticmethod
     def _inspect_posix_permissions(path):

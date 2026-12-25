@@ -672,6 +672,10 @@ _LABEL_REPLACEMENTS = {
     "nat": "NAT",
     "vpn": "VPN",
     "acl": "ACL",
+    "hkcu": "HKCU",
+    "mitm": "MITM",
+    "ca": "CA",
+    "cas": "CAs",
 }
 
 

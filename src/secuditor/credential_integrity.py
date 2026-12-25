@@ -299,7 +299,28 @@ class CredentialIntegrityAudit:
                     ACCESS_DENIED_OBJECT_ACE_TYPE,
                 }
 
-                denied_sids: set[str] = set()
+                FILE_ALL_ACCESS = 0x001F01FF
+                FILE_GENERIC_READ = 0x00120089
+                FILE_GENERIC_WRITE = 0x00120116
+                FILE_GENERIC_EXECUTE = 0x001200A0
+                GENERIC_ALL = 0x10000000
+                GENERIC_EXECUTE = 0x20000000
+                GENERIC_WRITE = 0x40000000
+                GENERIC_READ = 0x80000000
+
+                def _expand_hive_mask(raw_m: int) -> int:
+                    m = int(raw_m) & 0xFFFFFFFF
+                    if m & GENERIC_ALL:
+                        m |= FILE_ALL_ACCESS
+                    if m & GENERIC_READ:
+                        m |= FILE_GENERIC_READ
+                    if m & GENERIC_WRITE:
+                        m |= FILE_GENERIC_WRITE
+                    if m & GENERIC_EXECUTE:
+                        m |= FILE_GENERIC_EXECUTE
+                    return m & ~0xF0000000
+
+                denied_masks: dict[str, int] = {}
                 has_system = False
                 overly_permissive = False
                 unexpected_principals = False
@@ -320,6 +341,14 @@ class CredentialIntegrityAudit:
                         continue
                     if ace_type not in allow_types and ace_type not in deny_types:
                         continue
+                    if header.AceSize < 8:
+                        continue
+
+                    raw_mask = ctypes.cast(
+                        ctypes.c_void_p(ace_ptr.value + 4),
+                        ctypes.POINTER(wintypes.DWORD),
+                    ).contents.value
+                    ace_mask = _expand_hive_mask(raw_mask)
 
                     if ace_type in object_types:
                         if header.AceSize < 12:
@@ -358,9 +387,10 @@ class CredentialIntegrityAudit:
                         continue
 
                     if ace_type in deny_types:
-                        denied_sids.add(sid_str)
+                        denied_masks[sid_str] = denied_masks.get(sid_str, 0) | ace_mask
                         continue
-                    if sid_str in denied_sids:
+                    effective_mask = ace_mask & ~denied_masks.get(sid_str, 0)
+                    if not effective_mask:
                         continue
 
                     if sid_str == "S-1-5-18":

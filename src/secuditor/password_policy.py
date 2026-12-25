@@ -308,6 +308,8 @@ class PasswordPolicyAudit:
                 and acct_domain.casefold() == computer_name.casefold()
             )
             is_cloud = acct_domain.casefold() in ("azuread", "microsoftaccount")
+            if is_cloud:
+                report["account_type"] = "cloud"
 
             acct_server = None
             query_allowed = is_local

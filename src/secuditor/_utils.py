@@ -101,6 +101,9 @@ def _system_exe(name: str) -> str:
             if os.path.isfile(candidate):
                 return candidate
 
+    if base.lower().endswith((".dll", ".cpl")):
+        raise FileNotFoundError(f"System library not found in System32: {name}")
+
     return shutil.which(name) or name
 
 

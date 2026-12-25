@@ -454,11 +454,13 @@ class _EtwNetworkCapture:
 
     def process(self):
         """Block in ProcessTrace until stop() is called or stop_event is set."""
-        if not self._trace_handle:
-            return
+        with self._lock:
+            if self._stopped or not self._trace_handle:
+                return
+            th = self._trace_handle
         st = self._ensure_structs()
         ctypes = st["ctypes"]
-        handle_arr = (ctypes.c_uint64 * 1)(self._trace_handle)
+        handle_arr = (ctypes.c_uint64 * 1)(th)
         st["advapi32"].ProcessTrace(handle_arr, 1, None, None)
 
     def stop(self):

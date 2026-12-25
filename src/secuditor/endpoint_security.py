@@ -354,7 +354,10 @@ class SecuritySettingsAudit:
 
             any_proto = (not proto) or any(x.lower() in ("*", "any") for x in proto)
             any_lport = (not lport) or any(x.lower() in ("*", "any") for x in lport)
-            any_app = (not app) and (not svc) and (not pkg)
+            has_app = bool(app) and app.lower() not in ("*", "any")
+            has_svc = bool(svc) and svc.lower() not in ("*", "any")
+            has_pkg = bool(pkg) and pkg.lower() not in ("*", "any")
+            any_app = (not has_app) and (not has_svc) and (not has_pkg)
 
             rule_name = (fields.get("Name") or [val_name])[0].strip() or val_name
             if rule_name.startswith("@") and val_name and not val_name.startswith("{"):
@@ -379,29 +382,36 @@ class SecuritySettingsAudit:
                     if wide_range:
                         finding = ("Wide Port Range", f"{rule_name} [Ports {wide_range} | {prof_str}]")
 
-            if finding is None and app:
+            if finding is None and has_app:
                 base = app.lower().rsplit("\\", 1)[-1]
                 if base in cls._FW_RISKY_LOLBINS:
                     port_desc = ",".join(lport[:4]) if lport else "Any Port"
                     finding = ("LOLBin Inbound", f"{rule_name} [{base} ({port_desc}) | {prof_str}]")
 
-            if finding is None and "Public" in active_profs and lport:
-                matched_ports = set()
-                for lp in lport:
-                    if lp.isdigit():
-                        pnum = int(lp)
-                        if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
-                            matched_ports.add(pnum)
-                    elif "-" in lp:
-                        a, b = lp.split("-", 1)
-                        if a.isdigit() and b.isdigit():
-                            lo, hi = int(a), int(b)
-                            for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
-                                if lo <= rp <= hi:
-                                    matched_ports.add(rp)
-                if matched_ports:
-                    ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
-                    finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
+            if finding is None and "Public" in active_profs:
+                if any_lport and (any_proto or any(x in ("6", "17") for x in proto)):
+                    finding = ("Public Risky Port", f"{rule_name} [All Ports | Public]")
+                elif lport:
+                    matched_ports = set()
+                    for lp in lport:
+                        lp_low = lp.lower()
+                        if lp_low == "rpc-epmap":
+                            if 135 in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                matched_ports.add(135)
+                        elif lp.isdigit():
+                            pnum = int(lp)
+                            if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                matched_ports.add(pnum)
+                        elif "-" in lp:
+                            a, b = lp.split("-", 1)
+                            if a.isdigit() and b.isdigit():
+                                lo, hi = int(a), int(b)
+                                for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                    if lo <= rp <= hi:
+                                        matched_ports.add(rp)
+                    if matched_ports:
+                        ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
+                        finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
 
             if finding is not None and finding not in seen:
                 seen.add(finding)
@@ -427,11 +437,15 @@ class SecuritySettingsAudit:
             }
             access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
             enabled_profiles = set()
+            rule_eval_profiles = set()
+            local_merge_profiles = set()
             findings = []
 
             for prof_name, subkey in profile_keys.items():
                 enabled = None
                 default_in = None
+                block_all_inbound = None
+                allow_local_merge = None
                 for base_path in (gpo_base, loc_base):
                     key_path = f"{base_path}\\{subkey}"
                     try:
@@ -448,37 +462,61 @@ class SecuritySettingsAudit:
                                     default_in = int(v)
                                 except (FileNotFoundError, TypeError, ValueError):
                                     pass
+                            if block_all_inbound is None:
+                                try:
+                                    v, _ = winreg.QueryValueEx(key, "DoNotAllowExceptions")
+                                    block_all_inbound = bool(int(v))
+                                except (FileNotFoundError, TypeError, ValueError):
+                                    pass
+                            if base_path == gpo_base and allow_local_merge is None:
+                                try:
+                                    v, _ = winreg.QueryValueEx(key, "AllowLocalPolicyMerge")
+                                    allow_local_merge = bool(int(v))
+                                except (FileNotFoundError, TypeError, ValueError):
+                                    pass
                     except OSError:
                         continue
 
                 is_on = True if enabled is None else enabled
                 if is_on:
                     enabled_profiles.add(prof_name)
-                    if default_in == 0:
-                        findings.append(
-                            ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
-                        )
+                    if not block_all_inbound:
+                        rule_eval_profiles.add(prof_name)
+                        if allow_local_merge is not False:
+                            local_merge_profiles.add(prof_name)
+                        if default_in == 0:
+                            findings.append(
+                                ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
+                            )
 
             if not enabled_profiles:
                 return []
 
-            rule_entries = []
-            for rules_path in (f"{gpo_base}\\FirewallRules", f"{loc_base}\\FirewallRules"):
-                try:
-                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rules_path, 0, access) as rk:
-                        idx = 0
-                        while True:
-                            try:
-                                vname, vval, _ = winreg.EnumValue(rk, idx)
-                                idx += 1
-                                if isinstance(vval, str):
-                                    rule_entries.append((vname, vval))
-                            except OSError:
-                                break
-                except OSError:
-                    continue
+            if rule_eval_profiles:
+                gpo_entries = []
+                loc_entries = []
+                for rules_path, target_list in (
+                    (f"{gpo_base}\\FirewallRules", gpo_entries),
+                    (f"{loc_base}\\FirewallRules", loc_entries),
+                ):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rules_path, 0, access) as rk:
+                            idx = 0
+                            while True:
+                                try:
+                                    vname, vval, _ = winreg.EnumValue(rk, idx)
+                                    idx += 1
+                                    if isinstance(vval, str):
+                                        target_list.append((vname, vval))
+                                except OSError:
+                                    break
+                    except OSError:
+                        continue
 
-            findings.extend(self._parse_firewall_rule_findings(rule_entries, enabled_profiles))
+                if gpo_entries:
+                    findings.extend(self._parse_firewall_rule_findings(gpo_entries, rule_eval_profiles))
+                if loc_entries and local_merge_profiles:
+                    findings.extend(self._parse_firewall_rule_findings(loc_entries, local_merge_profiles))
             return findings
         except Exception:
             return []
@@ -533,7 +571,8 @@ class SecuritySettingsAudit:
             broad_path_exact = {
                 "*", "c:", "c:\\", "d:", "d:\\", "e:", "e:\\",
                 "c:\\users", "c:\\programdata", "c:\\windows", "c:\\temp",
-                "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%systemdrive%",
+                "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%",
+                "%systemdrive%", "%windir%", "%systemroot%", "%programdata%", "%public%",
             }
             broad_path_markers = ("\\appdata", "\\temp", "\\downloads", "\\desktop", "\\users\\public")
             risky_exts = {
@@ -555,12 +594,15 @@ class SecuritySettingsAudit:
                 ):
                     risky_hits.append(p)
             for e in sorted(excl_exts):
-                e_clean = e.lower().lstrip("*.")
-                if e_clean in risky_exts:
+                e_raw = e.strip().lower()
+                e_clean = e_raw.lstrip("*.")
+                if e_raw in ("*", ".*", "*.*") or not e_clean:
+                    risky_hits.append(e_raw or "*")
+                elif e_clean in risky_exts:
                     risky_hits.append(f".{e_clean}")
             for pr in sorted(excl_procs):
-                pr_base = os.path.basename(pr).lower()
-                if pr_base in risky_procs:
+                pr_base = os.path.basename(pr).strip().lower()
+                if pr_base in ("*", "*.*", "*.exe") or pr_base in risky_procs:
                     risky_hits.append(pr_base)
 
             total_excl = len(excl_paths) + len(excl_exts) + len(excl_procs)
@@ -1025,18 +1067,27 @@ class SecuritySettingsAudit:
 
     @staticmethod
     def _windows_macro_policy():
-        macro_paths = (
-            ("HKCU", r"Software\Policies\Microsoft\Office\16.0\Word\Security"),
-            ("HKLM", r"Software\Policies\Microsoft\Office\16.0\Word\Security"),
-            ("HKCU", r"Software\Microsoft\Office\16.0\Word\Security"),
-        )
-        raw_macro = None
-        for root_name, path in macro_paths:
-            raw_macro = read_registry_value(root_name, path, "VBAWarnings")
-            if raw_macro is not None:
-                break
+        office_apps = ("Word", "Excel", "PowerPoint", "Access")
+        office_vers = ("16.0", "15.0")
 
-        if raw_macro is None:
+        found_vals = []
+        for ver in office_vers:
+            for app_name in office_apps:
+                app_paths = (
+                    ("HKCU", rf"Software\Policies\Microsoft\Office\{ver}\{app_name}\Security"),
+                    ("HKLM", rf"Software\Policies\Microsoft\Office\{ver}\{app_name}\Security"),
+                    ("HKCU", rf"Software\Microsoft\Office\{ver}\{app_name}\Security"),
+                )
+                for root_name, path in app_paths:
+                    val = read_registry_value(root_name, path, "VBAWarnings")
+                    if val is not None:
+                        try:
+                            found_vals.append((int(str(val).strip()), app_name, val))
+                        except (TypeError, ValueError):
+                            found_vals.append((None, app_name, val))
+                        break
+
+        if not found_vals:
             office_installed = False
             try:
                 import winreg
@@ -1068,18 +1119,23 @@ class SecuritySettingsAudit:
                 else ["N/A (Office Not Installed)"]
             )
 
-        try:
-            macro_val = int(str(raw_macro).strip())
-        except (TypeError, ValueError):
-            macro_val = raw_macro
-
         mapping = {
             4: "Disabled (No macros)",
             3: "Disabled (Except digitally signed)",
             2: "Disabled (With notification)",
             1: "Enabled (All macros allowed - Unsafe)",
         }
-        return [mapping.get(macro_val, f"Unknown ({raw_macro})")]
+        numeric_vals = [(v, app) for v, app, _ in found_vals if v in mapping]
+        if numeric_vals:
+            # Report the weakest (most permissive) effective policy across apps (1 = weakest, 4 = strictest)
+            weakest = min(v for v, _ in numeric_vals)
+            label = mapping[weakest]
+            if weakest == 1:
+                unsafe_apps = list(dict.fromkeys(app for v, app in numeric_vals if v == 1))
+                label = f"{label} [{', '.join(unsafe_apps)}]"
+            return [label]
+        raw_first = found_vals[0][2]
+        return [f"Unknown ({raw_first})"]
 
     def _windows_system_restore(self):
         if is_windows_server():

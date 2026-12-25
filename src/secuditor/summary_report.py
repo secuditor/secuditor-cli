@@ -490,8 +490,24 @@ def build_summary_report(
             isinstance(comp, (dict, list)) and len(comp) > 0
         )
 
+        is_cloud_account = (
+            str(pwd.get("account_type") or "").lower() == "cloud"
+            or aff_label.startswith(("Entra ID", "Hybrid"))
+        )
+
         if req is False:
             rows.append(_row("Password Policy", "Minimal", aff_label, "Fail"))
+        elif is_win and req is None and is_cloud_account:
+            # Cloud-backed Entra ID / Microsoft Accounts enforce credentials externally;
+            # evaluate concrete local security signals (Windows Hello + lockout).
+            if hello_active and lockout_active:
+                rows.append(_row("Password Policy", "Strong", aff_label, "Pass"))
+            elif hello_active or (isinstance(min_len, int) and min_len >= 8 and lockout_active):
+                rows.append(_row("Password Policy", "Moderate", aff_label, "Pass"))
+            elif isinstance(min_len, int) and 0 <= min_len < 8 and not hello_active:
+                rows.append(_row("Password Policy", "Minimal", aff_label, "Fail"))
+            else:
+                rows.append(_row("Password Policy", "Unknown", aff_label, "N/A"))
         elif isinstance(min_len, int) and min_len < 8:
             if hello_active and lockout_active:
                 rows.append(_row("Password Policy", "Moderate", aff_label, "Pass"))

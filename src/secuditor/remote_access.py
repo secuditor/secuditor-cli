@@ -129,7 +129,7 @@ class RemoteAccessAudit:
         qc_out = self._run_raw(["sc.exe", "qc", "WinRM"]).upper()
         if not qc_out:
             return {"status": "Unknown", "running": False, "startup": "Unknown"}
-        if "1060" in qc_out:
+        if "FAILED 1060" in qc_out or ("1060" in qc_out and "SERVICE_NAME" not in qc_out):
             return {"status": "Disabled", "running": False, "startup": "Disabled"}
         if "SERVICE_NAME" not in qc_out:
             return {"status": "Unknown", "running": False, "startup": "Unknown"}
@@ -1170,7 +1170,12 @@ class RemoteAccessAudit:
         sp_q = self._run_raw(["sc.exe", "query", "Spooler"]).upper()
         if not sp_qc and not sp_q:
             result["RPC Print Spooler"] = "Unknown"
-        elif "DISABLED" in sp_qc or "STOPPED" in sp_q or "1060" in sp_qc:
+        elif (
+            "DISABLED" in sp_qc
+            or "STOPPED" in sp_q
+            or "FAILED 1060" in sp_qc
+            or ("1060" in sp_qc and "START_TYPE" not in sp_qc)
+        ):
             result["RPC Print Spooler"] = "Disabled"
         elif "RUNNING" not in sp_q and "START_TYPE" not in sp_qc:
             result["RPC Print Spooler"] = "Unknown"

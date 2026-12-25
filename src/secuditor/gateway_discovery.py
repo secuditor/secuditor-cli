@@ -615,9 +615,12 @@ class GatewayDiscoveryAudit:
 
     @staticmethod
     def _check_http_redirect(ip: str) -> bool:
+        clean_ip = str(ip or "").split("%", 1)[0].strip()
+        if not GatewayDiscoveryAudit._is_valid_ip(clean_ip):
+            return False
         conn = None
         try:
-            conn = http.client.HTTPConnection(ip, 80, timeout=1.5)
+            conn = http.client.HTTPConnection(clean_ip, 80, timeout=1.5)
             conn.request("HEAD", "/", headers={"User-Agent": "Secuditor"})
             resp = conn.getresponse()
             loc = resp.getheader("Location", "") or ""
@@ -635,8 +638,8 @@ class GatewayDiscoveryAudit:
 
     def detect_management_ports(self, ip: str | None) -> str:
         """Probe common gateway TCP management ports concurrently."""
-        ip_key = str(ip or "").strip()
-        if not ip_key:
+        ip_key = str(ip or "").split("%", 1)[0].strip()
+        if not ip_key or not self._is_valid_ip(ip_key):
             return "Unable to scan"
 
         def _check(port: int):
@@ -671,6 +674,8 @@ class GatewayDiscoveryAudit:
             return "No web interface detected", ""
 
         clean_ip = ip.split("%", 1)[0].strip()
+        if not self._is_valid_ip(clean_ip):
+            return "No web interface detected", ""
         fingerprint_parts: list[str] = []
 
         for scheme, port in (("http", 80), ("https", 443)):
