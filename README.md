@@ -14,7 +14,6 @@
 <a href="#standalone-tools"><b>Standalone Tools</b></a> &nbsp; ✦ &nbsp;
 <a href="#python-library-usage"><b>Python API</b></a> &nbsp; ✦ &nbsp;
 <a href="#-project-structure"><b>Project Structure</b></a> &nbsp; ✦ &nbsp;
-<a href="#ethical-use"><b>Ethical Use</b></a> &nbsp; ✦ &nbsp;
 <a href="#policies--docs"><b>Policies &amp; Docs</b></a>
 </div>
 
@@ -256,13 +255,6 @@ The Secuditor name, logos, and original branding elements are the property of Me
 Permission to use these branding elements in modified or redistributed versions of the software is not granted. 
 This notice does not restrict the rights granted under the MIT License to use, modify, and redistribute the software itself.
 
-## Ethical Use
-
-**Secuditor CLI** is intended solely for lawful and authorized use.
-You must obtain explicit permission from the network owner before scanning, auditing, or testing any systems.
-The author assumes no liability for misuse or for actions that violate applicable laws or organizational policies.
-Use responsibly and in compliance with local laws and regulations.
-
 ## License
 
 MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/main/LICENSE) for details.
@@ -272,6 +264,13 @@ MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/ma
 - [Changelog](https://github.com/secuditor/secuditor-cli/blob/main/CHANGELOG.md)
 - [Privacy Policy](https://github.com/secuditor/secuditor-cli/blob/main/PRIVACY.md)
 - [Security Policy](https://github.com/secuditor/secuditor-cli/blob/main/SECURITY.md)
+
+### Ethical Use
+
+**Secuditor CLI** is intended solely for lawful and authorized use.
+You must obtain explicit permission from the network owner before scanning, auditing, or testing any systems.
+The author assumes no liability for misuse or for actions that violate applicable laws or organizational policies.
+Use responsibly and in compliance with local laws and regulations.
 
 ## Info
 
