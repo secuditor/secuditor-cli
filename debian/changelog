@@ -1,0 +1,5 @@
+secuditor (1.3.2-0kali1) kali-dev; urgency=medium
+
+  * Initial Debian/Kali native Python packaging for Secuditor CLI 1.3.2.
+
+ -- Menahem Levinski <mennylevinski@secuditor.com>  Fri, 25 Dec 2026 17:50:00 +0200

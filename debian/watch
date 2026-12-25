@@ -1,0 +1,4 @@
+version=4
+opts="filenamemangle=s%(?:.*?)?v?(\d[\d.]*)\.tar\.gz%secuditor-$1.tar.gz%" \
+  https://github.com/secuditor/secuditor-cli/tags \
+  (?:.*?/)?v?(\d[\d.]*)\.tar\.gz

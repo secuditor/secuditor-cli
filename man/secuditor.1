@@ -1,0 +1,136 @@
+.TH SECUDITOR 1 "December 2026" "secuditor 1.3.2" "User Commands"
+.SH NAME
+secuditor \- cross-platform security diagnostics and auditing toolkit
+.SH SYNOPSIS
+.B secuditor
+[\fB\-h\fR] [\fB\-v\fR] [\fB\-\-json\fR | \fB\-\-html\fR] [\fB\-\-theme\fR {\fIdark\fR,\fIlight\fR}] [\fB\-o\fR \fIPATH\fR]
+\fIAUDIT_FLAG\fR
+.br
+.B secuditor
+{\fB\-wif\fR | \fB\-trf\fR | \fB\-lan\fR} [\fITOOL_OPTIONS\fR]
+.SH DESCRIPTION
+.B secuditor
+is a read-only security diagnostics, configuration auditing, and system
+inventory tool supporting Linux, Windows, and macOS.
+All 14 core audit modules, the Wi-Fi Security Analyzer (\fB\-wif\fR), and
+the Traffic Flow Monitor (\fB\-trf\fR) are strictly read-only and never
+modify system or policy configuration.
+.PP
+The standalone LAN Discovery & Port Scanner (\fB\-lan\fR) performs active
+local-network host and port probing and is excluded from \fB\-all\fR; run
+it only on networks you own or are authorized to audit.
+.SH CORE AUDIT FLAGS
+Exactly one core audit flag must be specified:
+.TP
+.BR \-com ", " \-\-system
+Audit system specifications, firmware, memory, GPU, and connected hardware.
+.TP
+.BR \-end ", " \-\-endpoint
+Audit endpoint security controls (AppArmor/SELinux, firewall, LUKS/BitLocker/FileVault, ASLR, Secure Boot, snapshots).
+.TP
+.BR \-rem ", " \-\-remote
+Audit remote access services and protocols (SSH, RDP/VNC, SMB/Samba, NFS, FTP, CUPS, Telnet, WinRM, DCOM, Bluetooth).
+.TP
+.BR \-smb ", " \-\-shares
+Audit shared folders, network exports (SMB/Samba/NFS), and access permissions.
+.TP
+.BR \-pth ", " \-\-paths
+Scan sensitive files, credential/key artifacts, and permission exposure.
+.TP
+.BR \-prc ", " \-\-processes
+Run behavioral process anomaly scan with risk scoring.
+.TP
+.BR \-net ", " \-\-network
+Audit network adapters, IP addresses, gateways, DNS, DHCP, and hosts file integrity.
+.TP
+.BR \-dgm ", " \-\-gateway
+Audit default gateway discovery, OUI vendor fingerprinting, management ports, NAT, and VPN.
+.TP
+.BR \-app ", " \-\-apps
+Collect installed applications inventory.
+.TP
+.BR \-dsa ", " \-\-domain
+Audit directory/domain affiliation (SSSD/FreeIPA/AD/Entra ID), users, LAPS, NTLM, and NTP.
+.TP
+.BR \-pwd ", " \-\-password
+Audit password policy, PAM/lockout settings, and PIN/biometrics.
+.TP
+.BR \-crd ", " \-\-credentials
+Audit credential store integrity (\fI/etc/shadow\fR, \fIptrace_scope\fR, SAM/LSASS, Credential Guard, Keychain/SIP).
+.TP
+.BR \-prx ", " \-\-proxy
+Audit system/environment proxy settings, PAC scripts, bypass lists, and local proxy/tunnel listeners.
+.TP
+.BR \-ssl ", " \-\-intercep
+Audit SSL/TLS interception and certificate trust chains against OS and public WebPKI roots.
+.TP
+.BR \-all ", " \-\-audit
+Run all 14 core security audits in sequence and include the executive Summary Report.
+.SH OUTPUT OPTIONS
+.TP
+.B \-\-json
+Output structured JSON instead of plain text (mutually exclusive with \fB\-\-html\fR).
+.TP
+.B \-\-html
+Output a self-contained, offline, XSS-safe HTML security report (core checks only; mutually exclusive with \fB\-\-json\fR).
+.TP
+.BR \-\-theme " {" dark , light }
+Initial color theme for \fB\-\-html\fR output (default: \fIdark\fR; core checks only).
+.TP
+.BR \-o " " \fIPATH\fR ", " \-\-output " " \fIPATH\fR
+Write plain-text, JSON, or HTML output to a UTF-8 file instead of stdout (creates missing parent directories).
+.TP
+.BR \-v ", " \-\-version
+Display the Secuditor CLI banner, version, license, and project links, then exit.
+.TP
+.BR \-h ", " \-\-help
+Show usage help and exit.
+.SH STANDALONE TOOLS
+Excluded from \fB\-all\fR. Each tool supports \fB\-h\fR, \fB\-\-json\fR, and \fB\-o\fR \fIPATH\fR:
+.TP
+.BR \-wif ", " \-\-wifi
+Read-only Wi-Fi Security Analyzer (views: \fB\-all\fR, \fB\-sid\fR, \fB\-cur\fR, \fB\-sec\fR, \fB\-ap\fR; modifier: \fB\-scan\fR).
+.TP
+.BR \-trf ", " \-\-traffic
+Read-only Traffic Flow Monitor (filters: \fB\-all\fR, \fB\-80,443\fR / \fB\-p\fR, \fB\-in\fR/\fB\-out\fR/\fB\-lan\fR, \fB\-tcp\fR/\fB\-udp\fR, \fB\-proc\fR, \fB\-t\fR, \fB\-live\fR).
+.TP
+.BR \-lan ", " \-\-lan
+Active LAN Discovery & Port Scanner (\fB\-all\fR, \fB\-host\fR, \fB\-sub\fR \fICIDR\fR, \fB\-22,80,443\fR / \fB\-p\fR, \fB\-tcp\fR/\fB\-udp\fR).
+.SH EXAMPLES
+.TP
+Run all 14 core audits and print the Summary Report:
+.B secuditor \-all
+.TP
+Export an offline HTML report in light theme:
+.B secuditor \-all \-\-html \-\-theme light \-o report.html
+.TP
+Run a single endpoint check as JSON:
+.B secuditor \-end \-\-json \-o endpoint.json
+.TP
+Inspect Wi-Fi security warnings:
+.B secuditor \-wif \-sec
+.SH EXIT STATUS
+.TP
+.B 0
+Audit or command completed successfully.
+.TP
+.B 1
+An unexpected error occurred during execution.
+.TP
+.B 2
+Invalid command-line arguments.
+.TP
+.B 130
+Interrupted by the user (Ctrl+C).
+.SH ETHICAL USE
+Secuditor CLI is intended solely for lawful and authorized use. Obtain explicit
+permission from the system or network owner before auditing or scanning any
+device or network.
+.SH SEE ALSO
+Project documentation and policies are installed under
+.I /usr/share/doc/secuditor/
+and online at
+.UR https://github.com/secuditor/secuditor-cli
+.UE .
+.SH AUTHOR
+Menahem Levinski <mennylevinski@secuditor.com>

@@ -1,0 +1,5 @@
+# Ensure Unix LF line endings for Debian packaging files, man pages, and CI workflows
+debian/** text eol=lf
+man/** text eol=lf
+.github/** text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,50 @@
+Source: secuditor
+Section: net
+Priority: optional
+Maintainer: Menahem Levinski <mennylevinski@secuditor.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ pybuild-plugin-pyproject,
+ python3-all,
+ python3-certifi (>= 2023.7.22),
+ python3-cryptography (>= 41.0),
+ python3-psutil (>= 5.9),
+ python3-setuptools (>= 77.0.3),
+Standards-Version: 4.7.2
+Homepage: https://github.com/secuditor/secuditor-cli
+Vcs-Browser: https://github.com/secuditor/secuditor-cli
+Vcs-Git: https://github.com/secuditor/secuditor-cli.git
+Rules-Requires-Root: no
+Testsuite: autopkgtest-pkg-pybuild
+
+Package: secuditor
+Architecture: all
+Multi-Arch: foreign
+Depends:
+ ${misc:Depends},
+ ${python3:Depends},
+Recommends:
+ ca-certificates,
+ iproute2,
+Suggests:
+ iw,
+ network-manager,
+ nftables,
+ pciutils,
+ ufw,
+Description: cross-platform security diagnostics and auditing toolkit
+ Secuditor CLI is an open-source Python library and command-line utility for
+ read-only host security diagnostics, configuration auditing, and system
+ inventory.
+ .
+ It audits endpoint security controls (MAC/AppArmor/SELinux, firewall,
+ encryption, ASLR, Secure Boot), remote access services, shared folders,
+ sensitive file permissions, suspicious running processes, network and
+ gateway configuration, installed applications, directory affiliation,
+ password policies, credential integrity, proxy settings, and SSL/TLS
+ interception, exporting plain-text, JSON, or offline HTML reports.
+ .
+ Standalone diagnostic tools for Wi-Fi security analysis (-wif), traffic
+ flow monitoring (-trf), and LAN discovery/port scanning (-lan) are also
+ included.

@@ -218,3 +218,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Debian / Kali packaging build artifacts
+.pybuild/
+deb-out/
+debian/.debhelper/
+debian/secuditor/
+debian/debhelper-build-stamp
+debian/files
+debian/*.log
+debian/*.substvars
+*.deb
+*.buildinfo
+*.changes
+

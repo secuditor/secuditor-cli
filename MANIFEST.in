@@ -1,0 +1,4 @@
+prune debian
+prune .github
+exclude .gitattributes
+exclude .gitignore

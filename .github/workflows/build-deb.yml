@@ -1,0 +1,158 @@
+name: Build Debian Package (Kali)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "debian/**"
+      - "man/**"
+      - "pyproject.toml"
+      - ".github/workflows/build-deb.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build & Validate .deb (Kali Rolling)
+    runs-on: ubuntu-latest
+    container:
+      image: kalilinux/kali-rolling
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Debian/Kali Python build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            dpkg-dev \
+            debhelper \
+            dh-python \
+            pybuild-plugin-pyproject \
+            lintian \
+            man-db \
+            python3-all \
+            python3-setuptools \
+            python3-certifi \
+            python3-cryptography \
+            python3-psutil
+
+      - name: Build binary .deb package (runs offline unit tests)
+        run: |
+          chmod +x debian/rules
+          dpkg-buildpackage -us -uc -b
+
+      - name: Inspect package contents and run Lintian
+        run: |
+          dpkg-deb --info ../secuditor_*_all.deb
+          dpkg-deb --contents ../secuditor_*_all.deb
+          lintian --allow-root -i -I --fail-on error ../secuditor_*.changes
+
+      - name: End-to-end .deb install and smoke test
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y ../secuditor_*_all.deb
+          secuditor -v
+          man -w secuditor
+          secuditor -end --json > /tmp/secuditor-end.json
+          python3 -c 'import json; d = json.load(open("/tmp/secuditor-end.json")); assert "checks" in d, d'
+          secuditor -end --html -o /tmp/secuditor-end.html
+          grep -q "<!DOCTYPE html>" /tmp/secuditor-end.html
+          apt-get remove -y secuditor
+          if command -v secuditor >/dev/null 2>&1; then
+            echo "ERROR: secuditor still present after apt remove" >&2
+            exit 1
+          fi
+
+      - name: Prepare .deb release artifacts
+        run: |
+          mkdir -p deb-out
+          cp ../secuditor_*_all.deb deb-out/
+          (cd deb-out && sha256sum secuditor_*_all.deb > SHA256SUMS)
+          cat deb-out/SHA256SUMS
+
+      - name: Upload .deb workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: secuditor-deb-kali
+          path: |
+            deb-out/secuditor_*_all.deb
+            deb-out/SHA256SUMS
+          if-no-files-found: error
+
+  verify-pypi:
+    name: Verify PyPI Build Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime and build dependencies
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m pip install -e .
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and verify PyPI sdist and wheel exclude debian/
+        run: |
+          python -m build --outdir /tmp/pypi-dist
+          python -m twine check /tmp/pypi-dist/*
+          python - <<'PY'
+          import os, tarfile, zipfile
+
+          dist_dir = "/tmp/pypi-dist"
+          for fname in sorted(os.listdir(dist_dir)):
+              fpath = os.path.join(dist_dir, fname)
+              if fname.endswith(".whl"):
+                  with zipfile.ZipFile(fpath) as zf:
+                      bad = [n for n in zf.namelist() if "debian" in n.lower() or ".github" in n.lower()]
+                      assert not bad, f"Unexpected entries in wheel: {bad}"
+              elif fname.endswith(".tar.gz"):
+                  with tarfile.open(fpath, "r:gz") as tf:
+                      bad = [n for n in tf.getnames() if "/debian" in n.lower() or "/.github" in n.lower()]
+                      assert not bad, f"Unexpected entries in sdist: {bad}"
+          print("PyPI wheel and sdist verified clean.")
+          PY
+
+  attach-release:
+    name: Attach .deb to GitHub Release
+    needs: [build-deb, verify-pypi]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: secuditor-deb-kali
+          path: deb-out
+
+      - name: Attach .deb and SHA256SUMS to tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" deb-out/secuditor_*_all.deb deb-out/SHA256SUMS \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG_NAME" deb-out/secuditor_*_all.deb deb-out/SHA256SUMS \
+              --repo "${{ github.repository }}" \
+              --title "Secuditor CLI $TAG_NAME" \
+              --generate-notes
+          fi
