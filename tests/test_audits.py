@@ -655,12 +655,15 @@ class TestSSLInterceptionAudit(unittest.TestCase):
         der = self._build_test_der("Unknown Corp", "www.google.com")
         audit = SSLInterception()
 
-        def fake_fetch(_host, _port, ctx, connect_host=None):
+        def fake_fetch(_host, _port, ctx, connect_host=None, proxy=None):
             if ctx.verify_mode == ssl.CERT_REQUIRED:
                 raise ssl.SSLCertVerificationError("self-signed certificate")
             return der, "TLSv1.3", "10.0.0.2"
 
-        with patch.object(audit, "_fetch_peer_cert", side_effect=fake_fetch):
+        with (
+            patch.object(audit, "_get_configured_https_proxy", return_value=(None, False)),
+            patch.object(audit, "_fetch_peer_cert", side_effect=fake_fetch),
+        ):
             result = audit.audit("www.google.com", 443)
 
         self.assertEqual(result["verdict"], "Suspicious")
@@ -1370,7 +1373,10 @@ class TestSuspiciousProcessesAudit(unittest.TestCase):
                 "_windows_motw_zone",
                 side_effect=lambda p: "3" if "svch0st" in str(p).lower() else None,
             ),
-            patch("os.stat", return_value=None),
+            patch(
+                "os.stat",
+                return_value=os.stat_result((0o100644, 0, 0, 1, 0, 0, 100_000, 0, 0, 0)),
+            ),
             patch.object(
                 audit,
                 "_path_matches_prefixes",
