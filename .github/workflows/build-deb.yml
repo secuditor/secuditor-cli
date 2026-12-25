@@ -67,7 +67,8 @@ jobs:
           secuditor -end --html -o /tmp/secuditor-end.html
           grep -q "<!DOCTYPE html>" /tmp/secuditor-end.html
           apt-get remove -y secuditor
-          if command -v secuditor >/dev/null 2>&1; then
+          hash -r
+          if [ -e /usr/bin/secuditor ] || command -v secuditor >/dev/null 2>&1; then
             echo "ERROR: secuditor still present after apt remove" >&2
             exit 1
           fi
