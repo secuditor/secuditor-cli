@@ -8,6 +8,19 @@
 
 <br>
 
+<div align="center">
+<a href="#installation"><b>Installation</b></a> &nbsp; ✦ &nbsp;
+<a href="#cli-usage"><b>CLI Usage</b></a> &nbsp; ✦ &nbsp;
+<a href="#standalone-tools"><b>Standalone Tools</b></a> &nbsp; ✦ &nbsp;
+<a href="#python-library-usage"><b>Python API</b></a> &nbsp; ✦ &nbsp;
+<a href="#-project-structure"><b>Project Structure</b></a> &nbsp; ✦ &nbsp;
+<a href="#ethical-use"><b>Ethical Use</b></a> &nbsp; ✦ &nbsp;
+<a href="#policies--docs"><b>Policies &amp; Docs</b></a>
+</div>
+
+---
+<br>
+
 # Secuditor CLI
 
 An open-source, cross-platform Python library and CLI for security diagnostics, configuration auditing, and system inventory across Windows, Linux, and macOS, inspired by Secuditor Lite.
@@ -47,12 +60,15 @@ Run a single audit module or `-all` / `--audit` to run the full suite:
 | Option&nbsp;/&nbsp;Argument | Description |
 | --- | --- |
 | `--json` | Output results as structured JSON to stdout (or to the file given by `-o`) |
-| `-o PATH` / `--output PATH` | Write plain-text or JSON output to a UTF-8 file instead of stdout (creates missing parent directories) |
-| `--version` | Show the installed `secuditor` version and exit |
+| `--html` | Output core audit results as a self-contained offline HTML report (supports Dark/Light toggle, search/filter, and print/PDF) |
+| `--theme dark\|light` | Initial color theme for `--html` output *(default: `dark`; core checks only)* |
+| `-o PATH` / `--output PATH` | Write plain-text, JSON, or HTML output to a UTF-8 file instead of stdout (creates missing parent directories) |
+| `-v` / `--version` | Show the Secuditor CLI banner and installed version, then exit |
 | `-h` / `--help` | Show CLI usage help, available audit flags, and options, then exit |
 
 - Plain-text `secuditor -all` prints each audit section followed by a **Summary Report** table with Pass / Fail / N/A counts and MITRE ATT&CK references.
 - JSON `secuditor -all --json` outputs a single JSON object containing all 14 audit module results keyed by module name.
+- HTML `secuditor -all --html -o report.html` generates a self-contained, offline, XSS-safe HTML report with a KPI summary bar, filterable Summary Report table with jump links, collapsible module cards, Dark/Light theme toggle, and print/PDF styling (also works for individual core checks such as `secuditor -end --html -o endpoint.html`).
 
 ### Examples
 
@@ -61,14 +77,23 @@ secuditor -all
 secuditor -all -o report.txt
 secuditor -all --json
 secuditor -all --json -o report.json
+secuditor -all --html -o report.html
+secuditor -all --html --theme light -o report.html
 
 secuditor -smb
 secuditor -end
+secuditor -end --html -o endpoint.html
 secuditor -prc
 
-secuditor --version
+secuditor -v
 secuditor --help
 ```
+
+### HTML Report Example
+
+<div align="center">
+  <img src="img/secuditor-cli-html-report.png" alt="Secuditor CLI HTML Security Audit Report" />
+</div>
 
 ## Standalone Tools
 
@@ -184,6 +209,7 @@ secuditor-cli/                        # Main repository root
 │       ├── __init__.py               # Public lazy-loaded exports & package version
 │       ├── _utils.py                 # Safe subprocess, registry & native Win32 helpers
 │       ├── cli.py                    # CLI argument parser, FullAudit & output formatting
+│       ├── html_report.py            # Self-contained offline HTML report builder (--html)
 │       ├── summary_report.py         # Executive Summary Report builder & table formatter
 │       ├── system_settings.py        # System specifications, firmware, memory & hardware
 │       ├── endpoint_security.py      # AV/EDR, firewall, encryption, UAC, MAC & Secure Boot

@@ -669,15 +669,15 @@ def build_summary_report(
             rows.append(_row("Proxy Configuration", "Unknown", "Network Security", "N/A"))
 
     # 18. SSL/TLS Interception (-ssl)
-    if ssl_res and "error" not in ssl_res:
-        sv = str(ssl_res.get("verdict") or "Unknown")
+    if ssl_res:
+        sv = str(ssl_res.get("verdict") or "")
         if sv == "Not Detected":
             rows.append(_row("SSL/TLS Interception", "NoDetect", "Network Security", "Pass"))
         elif sv == "Likely Legitimate":
             rows.append(_row("SSL/TLS Interception", "Authorized", "Network Security", "Pass"))
         elif sv == "Suspicious":
             rows.append(_row("SSL/TLS Interception", "Detected", "Network Security", "Fail"))
-        else:
+        elif sv == "Unknown" or "error" not in ssl_res:
             rows.append(_row("SSL/TLS Interception", "Unknown", "Network Security", "N/A"))
 
     # 19. Suspicious Activity (-prc)

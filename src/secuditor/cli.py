@@ -15,7 +15,8 @@ import sys
 import threading
 import time
 
-from . import __version__
+from . import __license__, __version__
+from .html_report import build_html_report
 from .summary_report import build_summary_report, format_summary_report
 
 _AUDIT_SPECS = {
@@ -36,6 +37,44 @@ _AUDIT_SPECS = {
 }
 
 _ALL_ORDER = ("com", "end", "rem", "smb", "pth", "prc", "net", "dgm", "app", "dsa", "pwd", "crd", "prx", "ssl")
+
+_VERSION_BANNER = (
+    "\u2591\u2588\u2580\u2580\u2591\u2588\u2580\u2580\u2591\u2588\u2580\u2580\u2591\u2588\u2591\u2588\u2591\u2588\u2580\u2584\u2591\u2580\u2588\u2580\u2591\u2580\u2588\u2580\u2591\u2588\u2580\u2588\u2591\u2588\u2580\u2584\u2591\u2591\u2591\u2588\u2580\u2580\u2591\u2588\u2591\u2591\u2591\u2580\u2588\u2580\n"
+    "\u2591\u2580\u2580\u2588\u2591\u2588\u2580\u2580\u2591\u2588\u2591\u2591\u2591\u2588\u2591\u2588\u2591\u2588\u2591\u2588\u2591\u2591\u2588\u2591\u2591\u2591\u2588\u2591\u2591\u2588\u2591\u2588\u2591\u2588\u2580\u2584\u2591\u2591\u2591\u2588\u2591\u2591\u2591\u2588\u2591\u2591\u2591\u2591\u2588\u2591\n"
+    "\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2591\u2591\u2580\u2580\u2580\u2591\u2591\u2580\u2591\u2591\u2580\u2580\u2580\u2591\u2580\u2591\u2580\u2591\u2591\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2580\u2591\u2580\u2580\u2580"
+)
+
+_VERSION_BANNER_ASCII = (
+    " ___  ___  ___ _   _ ___ ___ _____ ___  ___    ___ _    ___\n"
+    "/ __|| __|/ __| | | |   \\_ _|_   _/ _ \\| _ \\  / __| |  |_ _|\n"
+    "\\__ \\| _|| (__| |_| | |) | |  | || (_) |   / | (__| |__ | |\n"
+    "|___/|___|\\___|\\___/|___/___| |_| \\___/|_|_\\  \\___|____|___|"
+)
+
+
+def _format_version_output() -> str:
+    """Render the Secuditor CLI banner and version metadata, falling back to ASCII if stdout cannot encode Unicode blocks."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        _VERSION_BANNER.encode(encoding)
+        banner = _VERSION_BANNER
+    except (UnicodeEncodeError, LookupError):
+        banner = _VERSION_BANNER_ASCII
+    return (
+        f"{banner}\n"
+        f"Secuditor CLI {__version__}\n"
+        f"License: {__license__}\n"
+        "Website: https://secuditor.com/\n"
+        "Source: https://github.com/secuditor/secuditor-cli\n"
+    )
+
+
+class _VersionAction(argparse.Action):
+    """Print the Secuditor CLI ASCII banner and version, then exit."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser._print_message(_format_version_output(), sys.stdout)
+        parser.exit()
 
 
 class FullAudit:
@@ -64,15 +103,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "-v",
         "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+        action=_VersionAction,
+        nargs=0,
+        help="Show program's version number and exit",
     )
 
-    parser.add_argument(
+    fmt_group = parser.add_mutually_exclusive_group()
+    fmt_group.add_argument(
         "--json",
         action="store_true",
         help="Output results as JSON",
+    )
+    fmt_group.add_argument(
+        "--html",
+        action="store_true",
+        help="Output results as a self-contained offline HTML report",
+    )
+
+    parser.add_argument(
+        "--theme",
+        choices=("dark", "light"),
+        default="dark",
+        help="Color theme for --html output (default: dark)",
     )
 
     parser.add_argument(
@@ -833,16 +887,158 @@ def _prepare_output_path(raw_path: str) -> str:
     return resolved
 
 
-def _run_audit(args: argparse.Namespace) -> None:
+def _write_html_stdout(doc: str) -> None:
+    """Write HTML to sys.stdout safely even on non-UTF-8 console encodings."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        doc.encode(encoding)
+        print(doc, end="")
+    except (UnicodeEncodeError, LookupError):
+        safe_ascii = doc.encode("ascii", "xmlcharrefreplace").decode("ascii")
+        print(safe_ascii, end="")
+
+
+def _render_section_body(results, formatter=None) -> str:
+    """Render a single audit section body as plain text for HTML embedding."""
+    if (
+        callable(formatter)
+        and isinstance(results, dict)
+        and "error" not in results
+    ):
+        return str(formatter(results)).strip("\n")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _print_value(results)
+    return buf.getvalue().strip("\n")
+
+
+@contextlib.contextmanager
+def _progress_dots(
+    label: str,
+    *,
+    enabled: bool = True,
+    interval: float = 0.5,
+    max_dots: int = 120,
+    stream=None,
+):
+    """Display animated working dots on stderr while an export task runs on an interactive TTY."""
+    state = {"ok": True}
+    target = sys.stderr if stream is None else stream
+    is_tty = False
+    if enabled and target is not None:
+        try:
+            is_tty = bool(target.isatty())
+        except Exception:
+            is_tty = False
+
+    if not (enabled and is_tty):
+        yield state
+        return
+
+    stop_event = threading.Event()
+    write_lock = threading.Lock()
+    dot_count = [0]
+
+    def _safe_write(text: str) -> None:
+        with write_lock:
+            try:
+                target.write(text)
+                target.flush()
+            except Exception:
+                pass
+
+    _safe_write(f"{label}.")
+    dot_count[0] = 1
+
+    def _worker() -> None:
+        while not stop_event.wait(interval):
+            if dot_count[0] >= max_dots:
+                break
+            _safe_write(".")
+            dot_count[0] += 1
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    interrupted = False
+    try:
+        yield state
+    except KeyboardInterrupt:
+        interrupted = True
+        state["ok"] = False
+        raise
+    except Exception:
+        state["ok"] = False
+        raise
+    finally:
+        stop_event.set()
+        thread.join(timeout=1.0)
+        if interrupted:
+            _safe_write("\n")
+        elif not state["ok"]:
+            _safe_write(" x\n")
+        else:
+            _safe_write("\n")
+
+
+def _run_audit(args: argparse.Namespace, *, show_progress: bool = False) -> None:
     """Execute the selected audit and print results to sys.stdout."""
     if args.audit == "all":
         if args.json:
+            if show_progress:
+                collected = {}
+                for key in _ALL_ORDER:
+                    module_name, class_name, title = _AUDIT_SPECS[key]
+                    section_key = module_name.lstrip(".")
+                    with _progress_dots(f" -> {title}", enabled=True) as dot_state:
+                        try:
+                            module = import_module(module_name, package=__package__)
+                            audit_class = getattr(module, class_name)
+                            results = audit_class().audit()
+                        except Exception as exc:
+                            dot_state["ok"] = False
+                            results = {"error": str(exc)}
+                    collected[section_key] = results
+            else:
+                collected = FullAudit().audit()
             print(
                 json.dumps(
-                    FullAudit().audit(),
+                    collected,
                     indent=2,
                     default=str,
                     ensure_ascii=False,
+                )
+            )
+        elif args.html:
+            collected = {}
+            sections = []
+            for key in _ALL_ORDER:
+                module_name, class_name, title = _AUDIT_SPECS[key]
+                section_key = module_name.lstrip(".")
+                formatter = None
+                with _progress_dots(f" -> {title}", enabled=show_progress) as dot_state:
+                    try:
+                        module = import_module(module_name, package=__package__)
+                        audit_class = getattr(module, class_name)
+                        formatter = getattr(audit_class, "format_report", None)
+                        results = audit_class().audit()
+                    except Exception as exc:
+                        dot_state["ok"] = False
+                        results = {"error": str(exc)}
+                collected[section_key] = results
+                sections.append(
+                    (
+                        section_key,
+                        title,
+                        _render_section_body(results, formatter=formatter),
+                        results,
+                    )
+                )
+            summary = build_summary_report(collected)
+            _write_html_stdout(
+                build_html_report(
+                    sections,
+                    summary=summary,
+                    theme=getattr(args, "theme", "dark"),
                 )
             )
         else:
@@ -851,13 +1047,15 @@ def _run_audit(args: argparse.Namespace) -> None:
                 module_name, class_name, title = _AUDIT_SPECS[key]
                 section_key = module_name.lstrip(".")
                 formatter = None
-                try:
-                    module = import_module(module_name, package=__package__)
-                    audit_class = getattr(module, class_name)
-                    formatter = getattr(audit_class, "format_report", None)
-                    results = audit_class().audit()
-                except Exception as exc:
-                    results = {"error": str(exc)}
+                with _progress_dots(f" -> {title}", enabled=show_progress) as dot_state:
+                    try:
+                        module = import_module(module_name, package=__package__)
+                        audit_class = getattr(module, class_name)
+                        formatter = getattr(audit_class, "format_report", None)
+                        results = audit_class().audit()
+                    except Exception as exc:
+                        dot_state["ok"] = False
+                        results = {"error": str(exc)}
                 collected[section_key] = results
                 print_results(
                     title, results, as_json=False, formatter=formatter
@@ -866,10 +1064,29 @@ def _run_audit(args: argparse.Namespace) -> None:
         return
 
     module_name, class_name, title = _AUDIT_SPECS[args.audit]
-    module = import_module(module_name, package=__package__)
-    audit_class = getattr(module, class_name)
-    formatter = getattr(audit_class, "format_report", None)
-    results = audit_class().audit()
+    with _progress_dots(f" -> {title}", enabled=show_progress):
+        module = import_module(module_name, package=__package__)
+        audit_class = getattr(module, class_name)
+        formatter = getattr(audit_class, "format_report", None)
+        results = audit_class().audit()
+    if args.html:
+        section_key = module_name.lstrip(".")
+        sections = [
+            (
+                section_key,
+                title,
+                _render_section_body(results, formatter=formatter),
+                results,
+            )
+        ]
+        _write_html_stdout(
+            build_html_report(
+                sections,
+                summary=None,
+                theme=getattr(args, "theme", "dark"),
+            )
+        )
+        return
     print_results(title, results, args.json, formatter=formatter)
 
 
@@ -892,8 +1109,9 @@ def _run_wifi_tool(remaining_args: list[str]) -> int:
     if args.output is not None:
         output_path = _prepare_output_path(args.output)
         buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            _exec()
+        with _progress_dots("Working", enabled=True):
+            with contextlib.redirect_stdout(buffer):
+                _exec()
         with open(output_path, "w", encoding="utf-8") as fh:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
@@ -1067,15 +1285,16 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
 
     if args.output is not None:
         output_path = _prepare_output_path(args.output)
-        results = _collect_with_interrupt()
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            print_results(
-                "Traffic Flow Monitor",
-                results,
-                as_json=args.json,
-                formatter=audit_class.format_report,
-            )
+        with _progress_dots("Working", enabled=True):
+            results = _collect_with_interrupt()
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                print_results(
+                    "Traffic Flow Monitor",
+                    results,
+                    as_json=args.json,
+                    formatter=audit_class.format_report,
+                )
         with open(output_path, "w", encoding="utf-8") as fh:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
@@ -1201,15 +1420,16 @@ def _run_lan_tool(remaining_args: list[str]) -> int:
 
     if args.output is not None:
         output_path = _prepare_output_path(args.output)
-        results = _collect_with_interrupt()
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            print_results(
-                "LAN Discovery & Port Scanner",
-                results,
-                as_json=args.json,
-                formatter=audit_class.format_report,
-            )
+        with _progress_dots("Working", enabled=True):
+            results = _collect_with_interrupt()
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                print_results(
+                    "LAN Discovery & Port Scanner",
+                    results,
+                    as_json=args.json,
+                    formatter=audit_class.format_report,
+                )
         with open(output_path, "w", encoding="utf-8") as fh:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
@@ -1241,12 +1461,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_path = _prepare_output_path(args.output)
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                _run_audit(args)
+                _run_audit(args, show_progress=True)
             with open(output_path, "w", encoding="utf-8") as fh:
                 fh.write(buffer.getvalue())
             print(f"Report saved to: {output_path}")
         else:
-            _run_audit(args)
+            _run_audit(args, show_progress=False)
         return 0
 
     except KeyboardInterrupt:

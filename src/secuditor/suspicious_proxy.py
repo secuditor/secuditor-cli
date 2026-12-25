@@ -102,7 +102,11 @@ class SuspiciousProxyAudit:
             rest = tok
             eq_idx = tok.find("=")
             scheme_idx = tok.find("://")
-            if eq_idx > 0 and (scheme_idx < 0 or eq_idx < scheme_idx):
+            if (
+                eq_idx > 0
+                and (scheme_idx < 0 or eq_idx < scheme_idx)
+                and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*", tok[:eq_idx])
+            ):
                 prefix = tok[: eq_idx + 1]
                 rest = tok[eq_idx + 1 :]
 
@@ -776,8 +780,10 @@ class SuspiciousProxyAudit:
                 no_proxy_vals.append(val)
 
         for key in vars_to_check:
-            _add_entry("", key, os.environ.get(key) or os.environ.get(key.lower()))
-        _add_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))
+            _add_entry("", key, os.environ.get(key))
+            _add_entry("", key, os.environ.get(key.lower()))
+        _add_no_proxy(os.environ.get("NO_PROXY"))
+        _add_no_proxy(os.environ.get("no_proxy"))
 
         if self.system == "Windows":
             for scope_lbl, hive, subkey in (
@@ -899,6 +905,8 @@ class SuspiciousProxyAudit:
             loopback_listeners = []
             seen_loopback_keys = set()
             configured_loopback_ports = set()
+            has_unverified_loopback = False
+            has_restricted_loopback = False
 
             for scheme, host, port in endpoints:
                 if target_host is None:
@@ -922,11 +930,13 @@ class SuspiciousProxyAudit:
                     if listener_info is None:
                         listener_info = info
                     if not info:
+                        has_unverified_loopback = True
                         msg = f"Unowned/inactive local proxy on port {port}"
                         if msg not in triggers:
                             triggers.append(msg)
                     elif info.get("restricted"):
-                        pass
+                        has_unverified_loopback = True
+                        has_restricted_loopback = True
                     else:
                         lkey = (info.get("pid"), port)
                         if lkey not in seen_loopback_keys:
@@ -1041,7 +1051,11 @@ class SuspiciousProxyAudit:
             legit = False
             legit_reason = None
             legit_candidates = list(LEGIT_ISSUERS) + ["Microsoft", "Apple"]
-            if loopback_listeners and not unregistered_listeners:
+            if (
+                loopback_listeners
+                and not unregistered_listeners
+                and not has_unverified_loopback
+            ):
                 matched_vendors = []
                 all_verified = True
                 for l_info in loopback_listeners:
@@ -1072,6 +1086,9 @@ class SuspiciousProxyAudit:
             if not proxy_detected and not triggers:
                 verdict = "Not Detected"
                 reason = None
+            elif not triggers and has_restricted_loopback and not legit:
+                verdict = "Unknown"
+                reason = "Local proxy owner could not be verified (elevated privileges required)"
             elif not triggers:
                 verdict = "Likely Legitimate"
                 reason = (

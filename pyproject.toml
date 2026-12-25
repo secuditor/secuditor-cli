@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "secuditor"
-version = "1.3.1"
+version = "1.3.2"
 description = "Cross-platform security diagnostics and auditing toolkit."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"

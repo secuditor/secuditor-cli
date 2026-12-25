@@ -3718,6 +3718,129 @@ class TestV251LiteParityUpgrades(unittest.TestCase):
         self.assertEqual(_format_label("hkcu_root_cas"), "HKCU Root CAs")
         self.assertEqual(_format_label("hkcu_mitm_root_cas"), "HKCU MITM Root CAs")
 
+    def test_v132_summary_ssl_error_and_proxy_edge_cases(self):
+        from secuditor.summary_report import build_summary_report
+
+        # 1. SummaryReport retains SSL/TLS Interception row when Suspicious/Unknown also carries "error"
+        s_susp = build_summary_report({
+            "ssl_interception": {
+                "verdict": "Suspicious",
+                "ssl_interception_detected": True,
+                "error": "TLS handshake failed through proxy",
+            }
+        })
+        ssl_row = {r["element"]: r for r in s_susp["rows"]}["SSL/TLS Interception"]
+        self.assertEqual(ssl_row["status"], "Detected")
+        self.assertEqual(ssl_row["result"], "Fail")
+        self.assertIn("T1557", ssl_row["mitre"])
+
+        s_unk = build_summary_report({
+            "ssl_interception": {
+                "verdict": "Unknown",
+                "error": "Direct TLS blocked (PAC proxy configured)",
+            }
+        })
+        ssl_unk = {r["element"]: r for r in s_unk["rows"]}["SSL/TLS Interception"]
+        self.assertEqual(ssl_unk["status"], "Unknown")
+        self.assertEqual(ssl_unk["result"], "N/A")
+
+        # Pure crash dict without verdict is still omitted cleanly
+        s_err = build_summary_report({"ssl_interception": {"error": "RuntimeError"}})
+        self.assertNotIn("SSL/TLS Interception", {r["element"] for r in s_err["rows"]})
+
+        # 2. Schemeless proxy credential containing '=' does not leak password prefix
+        san, had_c = SuspiciousProxy._sanitize_proxy_value("alice:sec=ret@proxy.corp:8080")
+        self.assertTrue(had_c)
+        self.assertEqual(san, "alice:***@proxy.corp:8080")
+        self.assertNotIn("sec=", san)
+
+        # 3. _collect_env_proxies preserves distinct lowercase & uppercase POSIX proxy vars
+        lin_prx = SuspiciousProxy()
+        lin_prx.system = "Linux"
+        fake_env = {
+            "HTTP_PROXY": "http://upper.corp:8080",
+            "http_proxy": "http://lower.corp:3128",
+            "NO_PROXY": "localhost",
+            "no_proxy": "127.0.0.1",
+        }
+        with patch.object(os, "environ", fake_env), patch("builtins.open", side_effect=OSError):
+            entries, no_proxies = lin_prx._collect_env_proxies()
+        vals = [v for _, _, v in entries]
+        self.assertIn("http://upper.corp:8080", vals)
+        self.assertIn("http://lower.corp:3128", vals)
+        self.assertIn("localhost", no_proxies)
+        self.assertIn("127.0.0.1", no_proxies)
+
+        # 4. Non-root macOS restricted loopback listener returns Unknown (not Likely Legitimate)
+        mac_prx = SuspiciousProxy()
+        mac_prx.system = "Darwin"
+        with (
+            patch.object(
+                mac_prx,
+                "_collect_macos_system_proxy",
+                return_value={
+                    "manual": "http=127.0.0.1:8080",
+                    "raw_manual": "http=127.0.0.1:8080",
+                    "pac": None,
+                    "autodetect": False,
+                    "policy_enforced": False,
+                },
+            ),
+            patch.object(mac_prx, "_collect_env_proxies", return_value=([], [])),
+            patch.object(mac_prx, "_scan_unregistered_proxy_listeners", return_value=[]),
+            patch.object(
+                mac_prx,
+                "_find_listener_for_port",
+                return_value={
+                    "pid": None,
+                    "name": "Restricted (Permission Denied)",
+                    "path": "",
+                    "signature": "Unknown",
+                    "signer": "",
+                    "restricted": True,
+                },
+            ),
+        ):
+            mac_rep = mac_prx.audit()
+        self.assertEqual(mac_rep["analysis"]["verdict"], "Unknown")
+
+        # 5. Mixed loopback endpoints (one Zscaler-signed + one unowned) must stay Suspicious
+        win_prx = SuspiciousProxy()
+        win_prx.system = "Windows"
+        z_listener = {
+            "pid": 111,
+            "name": "zsatunnel.exe",
+            "path": r"C:\Program Files\Zscaler\zsatunnel.exe",
+            "signature": "Valid",
+            "signer": "Zscaler, Inc.",
+            "access_denied": False,
+        }
+        with (
+            patch.object(
+                win_prx,
+                "_collect_wininet",
+                return_value={
+                    "manual": "http=127.0.0.1:9000;https=127.0.0.1:9999",
+                    "raw_manual": "http=127.0.0.1:9000;https=127.0.0.1:9999",
+                    "pac": None,
+                    "autodetect": False,
+                    "policy_enforced": False,
+                },
+            ),
+            patch.object(win_prx, "_collect_winhttp", return_value=("Direct Access", "")),
+            patch.object(win_prx, "_collect_env_proxies", return_value=([], [])),
+            patch.object(win_prx, "_collect_portproxy_rules", return_value=[]),
+            patch.object(win_prx, "_scan_unregistered_proxy_listeners", return_value=[]),
+            patch.object(
+                win_prx,
+                "_find_listener_for_port",
+                side_effect=lambda port, host=None: z_listener if port == 9000 else None,
+            ),
+        ):
+            mix_rep = win_prx.audit()
+        self.assertEqual(mix_rep["analysis"]["verdict"], "Suspicious")
+        self.assertFalse(mix_rep["analysis"]["proxy_legit"])
+
 
 if __name__ == "__main__":
     unittest.main()

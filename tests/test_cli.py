@@ -581,6 +581,367 @@ class TestCLI(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 main(["-lan", "-all", "-80"])
 
+    def test_html_and_theme_options_and_core_only_validation(self):
+        parser = build_parser()
+        args_default = parser.parse_args(["-all", "--html"])
+        self.assertEqual(args_default.audit, "all")
+        self.assertTrue(args_default.html)
+        self.assertFalse(args_default.json)
+        self.assertEqual(args_default.theme, "dark")
+
+        args_light = parser.parse_args(["-end", "--html", "--theme", "light", "-o", "end.html"])
+        self.assertEqual(args_light.audit, "end")
+        self.assertTrue(args_light.html)
+        self.assertEqual(args_light.theme, "light")
+        self.assertEqual(args_light.output, "end.html")
+
+        # --json and --html are mutually exclusive; invalid theme rejected
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["-all", "--json", "--html"])
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["-all", "--html", "--theme", "neon"])
+            # Standalone tools do not accept --html
+            with self.assertRaises(SystemExit):
+                main(["-wif", "--html"])
+            with self.assertRaises(SystemExit):
+                main(["-trf", "--html"])
+            with self.assertRaises(SystemExit):
+                main(["-lan", "--html"])
+
+    def test_main_all_html_output_file_and_single_core_html_stdout(self):
+        def fake_import(module_name, package=None):
+            class FakeAudit:
+                def audit(self):
+                    if module_name == ".endpoint_security":
+                        return {
+                            "platform": "Linux",
+                            "hostname": "prod-web01",
+                            "checks": {
+                                "Mandatory Access Control": "AppArmor (Enabled)",
+                                "Host-based Firewall": "UFW (Off)",
+                            },
+                        }
+                    if module_name == ".ssl_interception":
+                        return {
+                            "platform": "Linux",
+                            "hostname": "prod-web01",
+                            "verdict": "Suspicious",
+                            "ssl_interception_detected": True,
+                            "interception_reason": "Untrusted CA",
+                        }
+                    return {"platform": "Linux", "hostname": "prod-web01"}
+
+            mod = type("FakeMod", (), {})()
+            for _, cls_name, _ in [
+                (".domain_settings", "DomainAudit", ""),
+                (".endpoint_security", "SecurityAudit", ""),
+                (".remote_access", "RemoteAccessSettings", ""),
+                (".shared_folders", "SharedFolders", ""),
+                (".sensitive_paths", "SensitivePaths", ""),
+                (".suspicious_processes", "SuspiciousProcesses", ""),
+                (".network_settings", "NetworkSettings", ""),
+                (".gateway_discovery", "GatewayDiscovery", ""),
+                (".installed_apps", "InstalledApps", ""),
+                (".password_policy", "PasswordPolicy", ""),
+                (".credential_integrity", "CredentialIntegrity", ""),
+                (".ssl_interception", "SSLInterception", ""),
+                (".suspicious_proxy", "SuspiciousProxy", ""),
+                (".system_settings", "SystemSettings", ""),
+            ]:
+                setattr(mod, cls_name, FakeAudit)
+            return mod
+
+        # 1. Full suite `-all --html --theme light -o report.html`
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "reports", "audit.html")
+            stdout = io.StringIO()
+            with patch("secuditor.cli.import_module", side_effect=fake_import):
+                with contextlib.redirect_stdout(stdout):
+                    rc = main(["-all", "--html", "--theme", "light", "-o", out_path])
+            self.assertEqual(rc, 0)
+            self.assertIn("Report saved to:", stdout.getvalue())
+            with open(out_path, encoding="utf-8") as fh:
+                doc = fh.read()
+
+        self.assertTrue(doc.startswith("<!DOCTYPE html>"))
+        self.assertIn('data-theme="light"', doc)
+        self.assertIn("Content-Security-Policy", doc)
+        self.assertIn("Platform:</span> <span>Linux</span>", doc)
+        self.assertIn("<h2>Summary Report</h2>", doc)
+        self.assertIn("Total Controls", doc)
+        self.assertIn('href="#node-endpoint_security"', doc)
+        self.assertIn('href="#node-ssl_interception"', doc)
+        self.assertIn("Included Audit Sections", doc)
+        self.assertIn("Alert Detected", doc)
+        self.assertIn("Dark Mode", doc)
+
+        # 2. Single core check `-ssl --html` prints HTML to stdout without full-suite summary table
+        stdout_single = io.StringIO()
+        with patch("secuditor.cli.import_module", side_effect=fake_import):
+            with contextlib.redirect_stdout(stdout_single):
+                rc2 = main(["-ssl", "--html"])
+        self.assertEqual(rc2, 0)
+        single_doc = stdout_single.getvalue()
+        self.assertTrue(single_doc.startswith("<!DOCTYPE html>"))
+        self.assertIn('data-theme="dark"', single_doc)
+        self.assertNotIn("<h2>Summary Report</h2>", single_doc)
+        self.assertNotIn("Included Audit Sections", single_doc)
+        self.assertIn("SSL Interception Audit", single_doc)
+        self.assertIn("Alert Detected", single_doc)
+        self.assertIn('<span class="alert-mark">Suspicious</span>', single_doc)
+
+    def test_html_report_xss_escaping_macos_platform_and_no_false_highlights(self):
+        from secuditor.html_report import build_html_report
+
+        doc = build_html_report(
+            [
+                (
+                    "gateway_discovery",
+                    "Gateway Discovery Audit",
+                    "Management Ports: 80/HTTP (Exposed), 443/HTTPS (Closed)\nNote: <script>alert(1)</script>",
+                    {"platform": "Darwin", "hostname": "mac<evil>"},
+                ),
+                (
+                    "sensitive_paths",
+                    "Sensitive Paths Audit",
+                    "Summary: No High Risk findings\nStatus: Not Exposed",
+                    {"platform": "Darwin", "summary": {"high": 0}},
+                ),
+            ],
+            summary={
+                "rows": [
+                    {
+                        "element": "Network Gateway",
+                        "status": "Exposed",
+                        "reference": "<b>Router</b>",
+                        "result": "Fail",
+                        "mitre": "T1046",
+                    }
+                ]
+            },
+            theme="dark",
+            hostname="mac<evil>",
+            platform_name="Darwin",
+            timestamp="2026-12-25 12:00:00",
+        )
+        self.assertNotIn("<script>alert(1)</script>", doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+        self.assertIn("mac&lt;evil&gt;", doc)
+        self.assertIn("&lt;b&gt;Router&lt;/b&gt;", doc)
+        self.assertIn("Platform:</span> <span>macOS</span>", doc)
+        self.assertIn('<span class="alert-mark">80/HTTP (Exposed)</span>', doc)
+        # Sensitive Paths had only "No High Risk" / "Not Exposed" -> Reviewed, no alert-mark
+        sp_idx = doc.index('id="node-sensitive_paths"')
+        sp_card = doc[sp_idx : doc.index("</details>", sp_idx)]
+        self.assertIn("Reviewed", sp_card)
+        self.assertNotIn("alert-mark", sp_card)
+
+    def test_html_report_v132_bug_fixes(self):
+        from secuditor.cli import _write_html_stdout
+        from secuditor.html_report import build_html_report
+
+        doc = build_html_report(
+            [
+                (
+                    "shared_folders",
+                    "Shared Folders Audit",
+                    "Count: 2\nCustom Count: 0\nExposed Count: 0\nUnverified Count: 0",
+                    {"platform": "Windows", "exposed_count": 0},
+                ),
+                (
+                    "sensitive_paths",
+                    "Sensitive Paths Audit",
+                    "Summary: 10 High Risk findings\nPort 8080 Exposed",
+                    {"platform": "Windows", "summary": {"high": 10}},
+                ),
+                (
+                    "credential_integrity",
+                    "Credential Integrity Audit",
+                    "Credential Guard: Active",
+                    {"platform": "Windows", "summary": {"status": "At Risk"}},
+                ),
+            ],
+            summary=None,
+            theme="dark",
+            timestamp="2026-12-25 12:30:00",
+        )
+        # 1. Clean Shared Folders ("Exposed Count: 0") must NOT false-alarm
+        sf_idx = doc.index('id="node-shared_folders"')
+        sf_card = doc[sf_idx : doc.index("</details>", sf_idx)]
+        self.assertIn("Reviewed", sf_card)
+        self.assertNotIn("Alert Detected", sf_card)
+        self.assertNotIn("alert-mark", sf_card)
+
+        # 2. Counts/ports ending in '0' (10 High Risk, Port 8080 Exposed) ARE highlighted
+        sp_idx = doc.index('id="node-sensitive_paths"')
+        sp_card = doc[sp_idx : doc.index("</details>", sp_idx)]
+        self.assertIn("Alert Detected", sp_card)
+        self.assertIn('<span class="alert-mark">High Risk</span>', sp_card)
+        self.assertIn('<span class="alert-mark">Exposed</span>', sp_card)
+
+        # 3. Credential Integrity summary.status == "At Risk" triggers Alert Detected
+        ci_idx = doc.index('id="node-credential_integrity"')
+        ci_card = doc[ci_idx : doc.index("</details>", ci_idx)]
+        self.assertIn("Alert Detected", ci_card)
+
+        # 4. Non-UTF-8 stdout (cp437) encodes Unicode via ASCII XML char refs without crashing
+        class _Cp437Stream(io.StringIO):
+            encoding = "cp437"
+
+            def write(self, s):
+                s.encode("cp437")
+                return super().write(s)
+
+        fake_out = _Cp437Stream()
+        with contextlib.redirect_stdout(fake_out):
+            _write_html_stdout("<!DOCTYPE html><title>Test &mdash; \u2013 \u26a0</title>")
+        self.assertIn("&#8211;", fake_out.getvalue())
+        self.assertIn("&#9888;", fake_out.getvalue())
+
+    def test_version_short_and_long_flags_with_banner_and_ascii_fallback(self):
+        from secuditor import __version__
+
+        for flag in ("-v", "--version"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    main([flag])
+            self.assertEqual(ctx.exception.code, 0)
+            rendered = out.getvalue()
+            self.assertIn(f"Secuditor CLI {__version__}", rendered)
+            self.assertIn("License: MIT", rendered)
+            self.assertIn("Website: https://secuditor.com/", rendered)
+            self.assertIn("Source: https://github.com/secuditor/secuditor-cli", rendered)
+            self.assertIn("\u2588", rendered)
+
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+            def write(self, s):
+                s.encode("ascii")
+                return super().write(s)
+
+        ascii_out = _AsciiStream()
+        with contextlib.redirect_stdout(ascii_out):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["-v"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(f"Secuditor CLI {__version__}", ascii_out.getvalue())
+        self.assertIn("License: MIT", ascii_out.getvalue())
+        self.assertIn("___", ascii_out.getvalue())
+
+    def test_progress_dots_core_and_standalone_exports(self):
+        import time
+        from secuditor.cli import _progress_dots
+
+        class _TtyStream(io.StringIO):
+            def __init__(self, enc="utf-8"):
+                super().__init__()
+                self._enc = enc
+
+            @property
+            def encoding(self):
+                return self._enc
+
+            def isatty(self):
+                return True
+
+        # 1. Direct helper: TTY animates dots cleanly without checkmark; error shows x
+        tty_utf8 = _TtyStream("utf-8")
+        with _progress_dots(" -> Test Audit", enabled=True, interval=0.02, stream=tty_utf8):
+            time.sleep(0.07)
+        self.assertIn(" -> Test Audit..", tty_utf8.getvalue())
+        self.assertTrue(tty_utf8.getvalue().endswith(".\n"))
+        self.assertNotIn("\u2713", tty_utf8.getvalue())
+
+        tty_cp437 = _TtyStream("cp437")
+        with _progress_dots("Working", enabled=True, interval=0.05, stream=tty_cp437):
+            pass
+        self.assertEqual(tty_cp437.getvalue(), "Working.\n")
+
+        tty_fail = _TtyStream("utf-8")
+        with _progress_dots(" -> Failing Audit", enabled=True, interval=0.05, stream=tty_fail) as st:
+            st["ok"] = False
+        self.assertTrue(tty_fail.getvalue().endswith(" x\n"))
+
+        # Non-TTY stays silent
+        non_tty = io.StringIO()
+        with _progress_dots(" -> Silent", enabled=True, interval=0.01, stream=non_tty):
+            pass
+        self.assertEqual(non_tty.getvalue(), "")
+
+        # 2. Core `-all --html -o` prints Lite-style per-module dots on TTY stderr, never in HTML file
+        def fake_import(module_name, package=None):
+            class FakeAudit:
+                def audit(self):
+                    return {"platform": "Windows", "hostname": "TESTHOST"}
+
+            mod = type("FakeMod", (), {})()
+            for _, cls_name, _ in [
+                (".domain_settings", "DomainAudit", ""),
+                (".endpoint_security", "SecurityAudit", ""),
+                (".remote_access", "RemoteAccessSettings", ""),
+                (".shared_folders", "SharedFolders", ""),
+                (".sensitive_paths", "SensitivePaths", ""),
+                (".suspicious_processes", "SuspiciousProcesses", ""),
+                (".network_settings", "NetworkSettings", ""),
+                (".gateway_discovery", "GatewayDiscovery", ""),
+                (".installed_apps", "InstalledApps", ""),
+                (".password_policy", "PasswordPolicy", ""),
+                (".credential_integrity", "CredentialIntegrity", ""),
+                (".ssl_interception", "SSLInterception", ""),
+                (".suspicious_proxy", "SuspiciousProxy", ""),
+                (".system_settings", "SystemSettings", ""),
+            ]:
+                setattr(mod, cls_name, FakeAudit)
+            return mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_out = os.path.join(tmpdir, "report.html")
+            tty_err = _TtyStream("utf-8")
+            stdout_buf = io.StringIO()
+            with (
+                patch("secuditor.cli.import_module", side_effect=fake_import),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(tty_err),
+            ):
+                rc = main(["-all", "--html", "-o", html_out])
+            self.assertEqual(rc, 0)
+            err_text = tty_err.getvalue()
+            self.assertIn(" -> System Settings Audit.", err_text)
+            self.assertIn(" -> SSL Interception Audit.", err_text)
+            self.assertNotIn("\u2713", err_text)
+            with open(html_out, encoding="utf-8") as fh:
+                saved_html = fh.read()
+            self.assertTrue(saved_html.startswith("<!DOCTYPE html>"))
+            self.assertNotIn(" -> System Settings Audit.", saved_html)
+
+            # 3. Standalone `-wif -all -o` prints simple `Working.` dot animation on TTY stderr
+            class FakeWifi:
+                def audit(self, view="all", active_rescan=False):
+                    return {"platform": "Windows", "view": view, "networks": []}
+
+                @classmethod
+                def format_report(cls, res):
+                    return "Wi-Fi clean"
+
+            wifi_out = os.path.join(tmpdir, "wifi.txt")
+            tty_err_w = _TtyStream("utf-8")
+            stdout_w = io.StringIO()
+            with (
+                patch("secuditor.cli.import_module") as mock_imp,
+                contextlib.redirect_stdout(stdout_w),
+                contextlib.redirect_stderr(tty_err_w),
+            ):
+                mock_imp.return_value.WifiSecurity = FakeWifi
+                rc_w = main(["-wif", "-all", "-o", wifi_out])
+            self.assertEqual(rc_w, 0)
+            self.assertIn("Working.", tty_err_w.getvalue())
+            self.assertNotIn("\u2713", tty_err_w.getvalue())
+            with open(wifi_out, encoding="utf-8") as fh:
+                self.assertIn("Wi-Fi clean", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

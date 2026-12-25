@@ -3,7 +3,18 @@ All notable changes to **Secuditor CLI** are documented in this file.
 
 ---
 
-## [1.3.1] – 2026-12-25 Latest
+## [1.3.2] – 2026-12-25 Latest
+- Added self-contained, offline, XSS-safe HTML report export (`--html` and `--theme dark|light`) for `-all` and all 14 core audit checks via `html_report.py`, featuring a KPI breakdown bar, filterable Summary Report table with section jump links, collapsible audit cards, alert highlighting, live Dark/Light toggle, strict offline CSP, and print/PDF styling
+- Fixed `SummaryReport` omitting `SSL/TLS Interception` rows when `Suspicious` or `Unknown` verdicts also include an `"error"` field (such as TLS proxy handshake failures or HKCU MITM root escalation)
+- Fixed HTML alert detection for `credential_integrity` (`summary.status`), eliminated false `Alert Detected` badges on clean `shared_folders` (`Exposed Count: 0`), fixed word-boundary matching in HTML negation guards, and added ASCII entity fallback when printing `--html` to non-UTF-8 stdout
+- Fixed `SuspiciousProxy` credential redaction when a schemeless password contains `=`, preserved distinct lowercase/uppercase POSIX proxy env vars, and hardened loopback listener verification for non-root macOS (`restricted`) and mixed signed/unowned loopback endpoints
+- Added `-v` / `--version` shortcut displaying the Secuditor CLI block-art banner (with automatic ASCII fallback on non-UTF-8 terminals) and version/license/links metadata
+- Added TTY-safe progress working dots on `stderr` during `-o` file exports (Lite-style per-module ` -> <Audit>...` for core exports, simple `Working....` animation for standalone `-wif`/`-trf`/`-lan` exports)
+- Removed unused CSS rules/variables from `html_report.py` and expanded offline unit test coverage to 104 tests
+
+---
+
+## [1.3.1] – 2026-12-25
 - Upgraded `SSLInterception` with Windows HKCU Root CA MITM store auditing (`T1553.004`), multi-target default TLS probing (`www.google.com`, `www.microsoft.com`, `www.cloudflare.com`), fail-closed TLS error handling on configured proxies, tightened proxy parsing/host validation, and anomaly checks for self-signed certificates, `>398`-day lifetimes, deprecated TLS versions (`SSLv2`–`TLSv1.1`), weak cipher suites, and weak keys
 - Upgraded `SuspiciousProxy` with unregistered tunnel/Tor/SOCKS listener scanning (`ligolo-ng`, `bore`, `rathole`, Tor/SOCKS ports), authority-scoped plaintext credential redaction and high-risk flagging, Win10/11 WPAD blob parsing, `bypass_list` reporting, direct `winreg` PortProxy lookup, multi-scope non-shadowing env proxy collection, `access_denied` handling for SYSTEM/root listeners, and all-listener legitimacy verification
 - Hardened `EndpointSecurity` firewall weak-rule analysis (wildcard `App=*`/`any`, Public `All Ports` & `rpc-epmap`, `DoNotAllowExceptions`, GPO `AllowLocalPolicyMerge`), Windows Defender exclusions (`%windir%`, `%systemroot%`, `%programdata%`, `%public%`, wildcard extensions/processes), and multi-app Office macro policy auditing (`Word`, `Excel`, `PowerPoint`, `Access` across Office `16.0` & `15.0`)
