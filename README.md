@@ -224,6 +224,19 @@ secuditor-cli/                        # Main repository root
 - Certain checks (such as `secedit` policy export, BitLocker, LAPS, ACLs, or protected process inspection on Windows, and root-owned configs, firewall rules, or PAM policies on Linux/macOS) may require elevated privileges and report `unknown` or `unavailable` otherwise.
 - Supported on Windows, Linux, and macOS with Python 3.10+.
 
+## Brand Notice
+
+The Secuditor name, logos, and original branding elements are the property of Menahem Levinski and are not covered by the MIT License. 
+Permission to use these branding elements in modified or redistributed versions of the software is not granted. 
+This notice does not restrict the rights granted under the MIT License to use, modify, and redistribute the software itself.
+
+## Ethical Use
+
+**Secuditor CLI** is intended solely for lawful and authorized use.
+You must obtain explicit permission from the network owner before scanning, auditing, or testing any systems.
+The author assumes no liability for misuse or for actions that violate applicable laws or organizational policies.
+Use responsibly and in compliance with local laws and regulations.
+
 ## License
 
 MIT License — see [LICENSE](https://github.com/secuditor/secuditor-cli/blob/main/LICENSE) for details.
