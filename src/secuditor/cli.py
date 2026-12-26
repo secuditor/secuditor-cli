@@ -919,9 +919,10 @@ def _progress_dots(
     enabled: bool = True,
     interval: float = 0.5,
     max_dots: int = 120,
+    clear_on_done: bool = False,
     stream=None,
 ):
-    """Display animated working dots on stderr while an export task runs on an interactive TTY."""
+    """Display animated working dots on stderr while an audit or export runs on an interactive TTY."""
     state = {"ok": True}
     target = sys.stderr if stream is None else stream
     is_tty = False
@@ -935,6 +936,7 @@ def _progress_dots(
         yield state
         return
 
+    effective_max = min(max_dots, 60) if clear_on_done else max_dots
     stop_event = threading.Event()
     write_lock = threading.Lock()
     dot_count = [0]
@@ -952,7 +954,7 @@ def _progress_dots(
 
     def _worker() -> None:
         while not stop_event.wait(interval):
-            if dot_count[0] >= max_dots:
+            if dot_count[0] >= effective_max:
                 break
             _safe_write(".")
             dot_count[0] += 1
@@ -972,7 +974,10 @@ def _progress_dots(
     finally:
         stop_event.set()
         thread.join(timeout=1.0)
-        if interrupted:
+        if clear_on_done:
+            total_len = len(label) + dot_count[0]
+            _safe_write("\r" + (" " * total_len) + "\r")
+        elif interrupted:
             _safe_write("\n")
         elif not state["ok"]:
             _safe_write(" x\n")
@@ -999,7 +1004,8 @@ def _run_audit(args: argparse.Namespace, *, show_progress: bool = False) -> None
                             results = {"error": str(exc)}
                     collected[section_key] = results
             else:
-                collected = FullAudit().audit()
+                with _progress_dots("Working", enabled=True, clear_on_done=True):
+                    collected = FullAudit().audit()
             print(
                 json.dumps(
                     collected,
@@ -1011,28 +1017,51 @@ def _run_audit(args: argparse.Namespace, *, show_progress: bool = False) -> None
         elif args.html:
             collected = {}
             sections = []
-            for key in _ALL_ORDER:
-                module_name, class_name, title = _AUDIT_SPECS[key]
-                section_key = module_name.lstrip(".")
-                formatter = None
-                with _progress_dots(f" -> {title}", enabled=show_progress) as dot_state:
-                    try:
-                        module = import_module(module_name, package=__package__)
-                        audit_class = getattr(module, class_name)
-                        formatter = getattr(audit_class, "format_report", None)
-                        results = audit_class().audit()
-                    except Exception as exc:
-                        dot_state["ok"] = False
-                        results = {"error": str(exc)}
-                collected[section_key] = results
-                sections.append(
-                    (
-                        section_key,
-                        title,
-                        _render_section_body(results, formatter=formatter),
-                        results,
+            if show_progress:
+                for key in _ALL_ORDER:
+                    module_name, class_name, title = _AUDIT_SPECS[key]
+                    section_key = module_name.lstrip(".")
+                    formatter = None
+                    with _progress_dots(f" -> {title}", enabled=True) as dot_state:
+                        try:
+                            module = import_module(module_name, package=__package__)
+                            audit_class = getattr(module, class_name)
+                            formatter = getattr(audit_class, "format_report", None)
+                            results = audit_class().audit()
+                        except Exception as exc:
+                            dot_state["ok"] = False
+                            results = {"error": str(exc)}
+                    collected[section_key] = results
+                    sections.append(
+                        (
+                            section_key,
+                            title,
+                            _render_section_body(results, formatter=formatter),
+                            results,
+                        )
                     )
-                )
+            else:
+                with _progress_dots("Working", enabled=True, clear_on_done=True):
+                    for key in _ALL_ORDER:
+                        module_name, class_name, title = _AUDIT_SPECS[key]
+                        section_key = module_name.lstrip(".")
+                        formatter = None
+                        try:
+                            module = import_module(module_name, package=__package__)
+                            audit_class = getattr(module, class_name)
+                            formatter = getattr(audit_class, "format_report", None)
+                            results = audit_class().audit()
+                        except Exception as exc:
+                            results = {"error": str(exc)}
+                        collected[section_key] = results
+                        sections.append(
+                            (
+                                section_key,
+                                title,
+                                _render_section_body(results, formatter=formatter),
+                                results,
+                            )
+                        )
             summary = build_summary_report(collected)
             _write_html_stdout(
                 build_html_report(
@@ -1047,7 +1076,10 @@ def _run_audit(args: argparse.Namespace, *, show_progress: bool = False) -> None
                 module_name, class_name, title = _AUDIT_SPECS[key]
                 section_key = module_name.lstrip(".")
                 formatter = None
-                with _progress_dots(f" -> {title}", enabled=show_progress) as dot_state:
+                dot_label = f" -> {title}" if show_progress else "Working"
+                with _progress_dots(
+                    dot_label, enabled=True, clear_on_done=not show_progress
+                ) as dot_state:
                     try:
                         module = import_module(module_name, package=__package__)
                         audit_class = getattr(module, class_name)
@@ -1064,7 +1096,8 @@ def _run_audit(args: argparse.Namespace, *, show_progress: bool = False) -> None
         return
 
     module_name, class_name, title = _AUDIT_SPECS[args.audit]
-    with _progress_dots(f" -> {title}", enabled=show_progress):
+    dot_label = f" -> {title}" if show_progress else "Working"
+    with _progress_dots(dot_label, enabled=True, clear_on_done=not show_progress):
         module = import_module(module_name, package=__package__)
         audit_class = getattr(module, class_name)
         formatter = getattr(audit_class, "format_report", None)
@@ -1095,10 +1128,11 @@ def _run_wifi_tool(remaining_args: list[str]) -> int:
     parser = build_wifi_parser()
     args = parser.parse_args(remaining_args)
 
-    def _exec() -> None:
-        module = import_module(".wifi_security", package=__package__)
-        audit_class = getattr(module, "WifiSecurity")
-        results = audit_class().audit(view=args.view, active_rescan=args.rescan)
+    def _exec(*, clear_progress: bool = False) -> None:
+        with _progress_dots("Working", enabled=clear_progress, clear_on_done=True):
+            module = import_module(".wifi_security", package=__package__)
+            audit_class = getattr(module, "WifiSecurity")
+            results = audit_class().audit(view=args.view, active_rescan=args.rescan)
         print_results(
             "Wi-Fi Security Analyzer",
             results,
@@ -1111,12 +1145,12 @@ def _run_wifi_tool(remaining_args: list[str]) -> int:
         buffer = io.StringIO()
         with _progress_dots("Working", enabled=True):
             with contextlib.redirect_stdout(buffer):
-                _exec()
+                _exec(clear_progress=False)
         with open(output_path, "w", encoding="utf-8") as fh:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
     else:
-        _exec()
+        _exec(clear_progress=True)
     return 0
 
 
@@ -1299,7 +1333,8 @@ def _run_traffic_tool(remaining_args: list[str]) -> int:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
     elif args.json:
-        results = _collect_with_interrupt()
+        with _progress_dots("Working", enabled=True, clear_on_done=True):
+            results = _collect_with_interrupt()
         print_results("Traffic Flow Monitor", results, as_json=True)
     else:
         _stream_live()
@@ -1434,7 +1469,8 @@ def _run_lan_tool(remaining_args: list[str]) -> int:
             fh.write(buffer.getvalue())
         print(f"Report saved to: {output_path}")
     elif args.json:
-        results = _collect_with_interrupt()
+        with _progress_dots("Working", enabled=True, clear_on_done=True):
+            results = _collect_with_interrupt()
         print_results("LAN Discovery & Port Scanner", results, as_json=True)
     else:
         _stream_live()

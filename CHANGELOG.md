@@ -3,7 +3,15 @@ All notable changes to **Secuditor CLI** are documented in this file.
 
 ---
 
-## [1.3.2] – 2026-12-25 Latest
+## [1.3.3] – 2026-12-26 Latest
+- Added native Debian / Kali Linux Python packaging (`debian/` with `dh-python`/`pybuild`, `man/secuditor.1`, `MANIFEST.in`, `.gitattributes`) and automated Kali Rolling `.deb` build, Lintian, install smoke-test, and PyPI integrity GitHub Actions workflow
+- Added auto-clearing `Working....` progress dots on interactive TTY `stderr` for direct single-check, `-all`, `-wif`, and standalone `--json` runs without polluting `stdout` or piped output
+- Updated `System Restore` passing status in `SummaryReport` from `Operates` to `Enforced`
+- Hardened offline unit test portability on Linux and Debian `pybuild` environments across Python 3.12–3.15 (104 tests)
+
+---
+
+## [1.3.2] – 2026-12-25
 - Added self-contained, offline, XSS-safe HTML report export (`--html` and `--theme dark|light`) for `-all` and all 14 core audit checks via `html_report.py`, featuring a KPI breakdown bar, filterable Summary Report table with section jump links, collapsible audit cards, alert highlighting, live Dark/Light toggle, strict offline CSP, and print/PDF styling
 - Fixed `SummaryReport` omitting `SSL/TLS Interception` rows when `Suspicious` or `Unknown` verdicts also include an `"error"` field (such as TLS proxy handshake failures or HKCU MITM root escalation)
 - Fixed HTML alert detection for `credential_integrity` (`summary.status`), eliminated false `Alert Detected` badges on clean `shared_folders` (`Exposed Count: 0`), fixed word-boundary matching in HTML negation guards, and added ASCII entity fallback when printing `--html` to non-UTF-8 stdout

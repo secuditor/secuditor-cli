@@ -26,11 +26,26 @@ An open-source, cross-platform Python library and CLI for security diagnostics, 
 
 ## Installation
 
+Choose **one** installation method — do not install both the `pip` package and the `.deb` package on the same Linux system.
+
+### PyPI (Windows, Linux, macOS)
+
 Requires Python 3.10 or later:
 
 ```bash
 pip install secuditor
 ```
+
+### Debian / Kali Linux (`.deb`)
+
+Download the latest `.deb` package and `SHA256SUMS` from [GitHub Releases](https://github.com/secuditor/secuditor-cli/releases/latest), then verify and install:
+
+```bash
+sha256sum -c SHA256SUMS
+sudo apt install ./secuditor_*_all.deb
+```
+
+> **Note (`pip` vs. `.deb` conflict):** Use either `pip` **or** the `.deb` package, not both together. On Debian/Kali Linux, `pip` installs into `~/.local/` or `/usr/local/`, which take precedence over the `.deb` package's `/usr/bin/secuditor` and `/usr/lib/python3/dist-packages/` in `$PATH` and Python's import path — causing an older `pip` install to shadow the `.deb` version. Before switching methods, remove the previous installation (`pip uninstall secuditor` before installing `.deb`, or `sudo apt remove secuditor` before installing via `pip`) and run `hash -r`.
 
 ## CLI Usage
 

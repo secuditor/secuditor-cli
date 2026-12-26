@@ -4,7 +4,7 @@
 
 from importlib import import_module
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 __author__ = "Menahem Levinski"
 __license__ = "MIT"
 

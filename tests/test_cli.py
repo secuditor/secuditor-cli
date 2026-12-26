@@ -942,6 +942,33 @@ class TestCLI(unittest.TestCase):
             with open(wifi_out, encoding="utf-8") as fh:
                 self.assertIn("Wi-Fi clean", fh.read())
 
+        # 4. Auto-clearing `Working....` for direct single-check stdout runs (no -o)
+        tty_clear = _TtyStream("utf-8")
+        with _progress_dots("Working", enabled=True, interval=0.02, clear_on_done=True, stream=tty_clear):
+            time.sleep(0.06)
+        cleared_out = tty_clear.getvalue()
+        self.assertTrue(cleared_out.startswith("Working.."))
+        self.assertTrue(cleared_out.endswith("\r"))
+        self.assertNotIn("\n", cleared_out)
+
+        class FakeSingleAudit:
+            def audit(self):
+                return {"platform": "Linux", "ok": True}
+
+        tty_single_err = _TtyStream("utf-8")
+        single_out = io.StringIO()
+        with (
+            patch("secuditor.cli.import_module") as mock_imp,
+            contextlib.redirect_stdout(single_out),
+            contextlib.redirect_stderr(tty_single_err),
+        ):
+            mock_imp.return_value.SecurityAudit = FakeSingleAudit
+            rc_s = main(["-end", "--json"])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(json.loads(single_out.getvalue()), {"platform": "Linux", "ok": True})
+        self.assertIn("Working.", tty_single_err.getvalue())
+        self.assertTrue(tty_single_err.getvalue().endswith("\r"))
+
 
 if __name__ == "__main__":
     unittest.main()

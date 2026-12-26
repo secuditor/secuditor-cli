@@ -2109,6 +2109,7 @@ class TestSection1RegressionFixes(unittest.TestCase):
         by_el = {r["element"]: r for r in summary["rows"]}
         self.assertEqual(by_el["Elevation Prompt"]["result"], "Fail")
         self.assertEqual(by_el["System Restore"]["result"], "Pass")
+        self.assertEqual(by_el["System Restore"]["status"], "Enforced")
 
         # Linux MAC Unknown -> N/A; vendor with 'off' doesn't false-Fail
         lin_summary = build_summary_report({

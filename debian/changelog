@@ -1,3 +1,12 @@
+secuditor (1.3.3-0kali1) kali-dev; urgency=medium
+
+  * New upstream release 1.3.3.
+  * Add auto-clearing interactive Working.... progress dots for direct CLI runs.
+  * Update System Restore passing status to Enforced in Summary Report.
+  * Improve Linux/pybuild offline test portability across Python 3.12-3.15.
+
+ -- Menahem Levinski <mennylevinski@secuditor.com>  Sat, 26 Dec 2026 12:58:00 +0200
+
 secuditor (1.3.2-0kali1) kali-dev; urgency=medium
 
   * Initial Debian/Kali native Python packaging for Secuditor CLI 1.3.2.

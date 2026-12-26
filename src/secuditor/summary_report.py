@@ -352,7 +352,7 @@ def build_summary_report(
             if key in end_checks:
                 sr = str(end_checks.get(key) or "Unknown").lower()
                 if sr.startswith(("enabled", "available", "configured")):
-                    rows.append(_row("System Restore", "Operates", ref_name, "Pass"))
+                    rows.append(_row("System Restore", "Enforced", ref_name, "Pass"))
                 elif key == "System Restore" and is_win and (
                     "windows server" in sr or on_win_server
                 ):
