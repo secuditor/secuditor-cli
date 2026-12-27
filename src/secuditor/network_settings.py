@@ -316,6 +316,13 @@ class NetworkSettingsAudit:
             "ip6-loopback",
             "broadcasthost",
         }
+        default_system_ipv6_entries = {
+            (ipaddress.ip_address("ff02::1"), "ip6-allnodes"),
+            (ipaddress.ip_address("ff02::2"), "ip6-allrouters"),
+            (ipaddress.ip_address("ff02::3"), "ip6-allhosts"),
+            (ipaddress.ip_address("ff00::0"), "ip6-mcastprefix"),
+            (ipaddress.ip_address("fe00::0"), "ip6-localnet"),
+        }
         try:
             local_host = (socket.gethostname() or "").strip().lower()
             if local_host:
@@ -373,7 +380,11 @@ class NetworkSettingsAudit:
                 h_low = host.strip().lower().rstrip(".")
                 if not h_low:
                     continue
-                if (is_loopback and h_low in default_local_names) or h_low in benign_local_names:
+                if (
+                    (is_loopback and h_low in default_local_names)
+                    or (ip_obj, h_low) in default_system_ipv6_entries
+                    or h_low in benign_local_names
+                ):
                     continue
                 h_labels = h_low.split(".")
                 is_sensitive = any(

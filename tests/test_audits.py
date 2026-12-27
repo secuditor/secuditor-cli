@@ -1142,6 +1142,7 @@ class TestSharedFoldersAudit(unittest.TestCase):
         with (
             patch("shutil.which", return_value=None),
             patch("builtins.open", side_effect=fake_open),
+            patch.object(audit, "_linux_samba_active", return_value=True),
             patch.object(audit, "_posix_path_permissions", return_value=(["POSIX mode: 0o755"], False)),
         ):
             report = audit.audit()
@@ -2561,7 +2562,6 @@ class TestCredentialIntegrityAudit(unittest.TestCase):
                 "Kerberos Ticket Cache": "Not present (0 tickets)",
                 "Windows Vault": "Not present (0 entries)",
             }),
-            patch.object(audit, "check_credential_guard", return_value="Enabled"),
             patch.object(audit, "check_lsass_integrity", return_value={
                 "Path": r"C:\Windows\System32\lsass.exe",
                 "SHA256": "a" * 64,
@@ -2579,24 +2579,25 @@ class TestCredentialIntegrityAudit(unittest.TestCase):
 
         self.assertEqual(res["summary"]["status"], "Protected")
         self.assertEqual(res["summary"]["warnings"], [])
+        self.assertNotIn("Credential Guard", res["checks"])
         rendered = CredentialIntegrityAudit.format_report(res)
-        self.assertIn("Credential Guard:", rendered)
+        self.assertNotIn("Credential Guard:", rendered)
+        self.assertIn("LSA Protection (RunAsPPL):", rendered)
         self.assertIn("Overall Status: Protected", rendered)
 
         summary = build_summary_report({"credential_integrity": res})
         by_elem = {r["element"]: r for r in summary["rows"]}
-        self.assertEqual(by_elem["Credential Guard"]["result"], "Pass")
+        self.assertNotIn("Credential Guard", by_elem)
         self.assertEqual(by_elem["Credential Integrity"]["result"], "Pass")
         self.assertEqual(by_elem["Credential Integrity"]["status"], "Enforced")
 
-        # 2. At-Risk Windows host (WDigest enabled, Credential Guard disabled, Accessible SAM, dumper running)
+        # 2. At-Risk Windows host (WDigest enabled, RunAsPPL disabled, Accessible SAM, dumper running)
         with (
             patch.object(audit, "check_cached_credentials", return_value={
                 "Domain Logon Cache Policy": "Enabled (10 default; Domain host)",
                 "Kerberos Ticket Cache": "Present (2 tickets)",
                 "Windows Vault": "Present (1 entry: 1 Windows)",
             }),
-            patch.object(audit, "check_credential_guard", return_value="Disabled"),
             patch.object(audit, "check_lsass_integrity", return_value={
                 "Path": r"C:\Windows\System32\lsass.exe",
                 "SHA256": "b" * 64,
@@ -2622,12 +2623,11 @@ class TestCredentialIntegrityAudit(unittest.TestCase):
 
         summary_risky = build_summary_report({"credential_integrity": risky})
         by_elem_r = {r["element"]: r for r in summary_risky["rows"]}
-        self.assertEqual(by_elem_r["Credential Guard"]["result"], "Fail")
-        self.assertEqual(by_elem_r["Credential Guard"]["mitre"], "T1003.001 (LSASS Dumping)")
+        self.assertNotIn("Credential Guard", by_elem_r)
         self.assertEqual(by_elem_r["Credential Integrity"]["result"], "Fail")
         self.assertEqual(by_elem_r["Credential Integrity"]["mitre"], "T1003 (Credential Dumping)")
 
-    def test_windows_helper_parsing_cmdkey_klist_vault_and_deviceguard(self):
+    def test_windows_helper_parsing_cmdkey_klist_and_vault(self):
         from secuditor.credential_integrity import CredentialIntegrityAudit
 
         audit = CredentialIntegrityAudit()
@@ -2638,17 +2638,6 @@ class TestCredentialIntegrityAudit(unittest.TestCase):
             return_value=(0, "    Target: LegacyGeneric:target=foo\n    Target: Domain:target=bar\n", ""),
         ):
             self.assertEqual(audit.check_credential_manager(), "2 stored credentials detected")
-
-        with (
-            patch("secuditor.credential_integrity.is_domain_controller", return_value=True),
-        ):
-            self.assertEqual(audit.check_credential_guard(), "Not supported on Domain Controllers")
-
-        with (
-            patch("secuditor.credential_integrity.is_domain_controller", return_value=False),
-            patch("secuditor.credential_integrity.run_powershell", return_value={"supported": True, "running": [1, 2]}),
-        ):
-            self.assertEqual(audit.check_credential_guard(), "Enabled")
 
         def fake_cmd(args, timeout=5.0):
             if args[0] == "klist":
@@ -2912,18 +2901,11 @@ class TestCrossPlatformCompatibilityFixes(unittest.TestCase):
         self.assertIn("/usr/sbin", parts)
         self.assertIn("/sbin", parts)
 
-    def test_credential_guard_home_unknown_sig_and_partial_sip(self):
+    def test_credential_unknown_sig_and_partial_sip(self):
         from secuditor.credential_integrity import CredentialIntegrityAudit
 
         audit = CredentialIntegrityAudit()
         audit.system = "Windows"
-
-        # Windows Home (Core) -> Not supported (not Disabled)
-        with (
-            patch("secuditor.credential_integrity.is_domain_controller", return_value=False),
-            patch("secuditor.credential_integrity.read_registry_value", return_value="Core"),
-        ):
-            self.assertEqual(audit.check_credential_guard(), "Not supported by current Windows edition")
 
         # verify_authenticode_native returning "Unknown" must map to "Unknown", not "Invalid"
         with (
@@ -3869,6 +3851,229 @@ class TestV251LiteParityUpgrades(unittest.TestCase):
             mix_rep = win_prx.audit()
         self.assertEqual(mix_rep["analysis"]["verdict"], "Suspicious")
         self.assertFalse(mix_rep["analysis"]["proxy_legit"])
+
+    def test_v134_linux_kali_bug_fixes(self):
+        import sys
+        import tempfile
+
+        from secuditor.domain_settings import DomainSettingsAudit
+        from secuditor.endpoint_security import SecuritySettingsAudit
+        from secuditor.html_report import _SUMMARY_SECTION_MAP
+        from secuditor.network_settings import NetworkSettingsAudit
+        from secuditor.sensitive_paths import SensitivePathsAudit
+        from secuditor.shared_folders import SharedFoldersAudit
+        from secuditor.summary_report import build_summary_report
+
+        # 1. DomainSettings: winbind in nsswitch.conf without active winbindd pipe stays None
+        nss_winbind = "passwd: files systemd winbind\ngroup: files systemd winbind\n"
+        with (
+            patch("builtins.open", return_value=io.StringIO(nss_winbind)),
+            patch("os.path.exists", return_value=False),
+        ):
+            self.assertIsNone(DomainSettingsAudit._linux_nsswitch_directory())
+        with (
+            patch("builtins.open", return_value=io.StringIO(nss_winbind)),
+            patch("os.path.exists", side_effect=lambda p: p == "/run/samba/winbindd/pipe"),
+        ):
+            self.assertEqual(DomainSettingsAudit._linux_nsswitch_directory(), "Winbind")
+
+        # 2. NetworkSettings: standard Debian/Kali IPv6 multicast entries are Clean; tampered ones caught
+        net_audit = NetworkSettingsAudit()
+        net_audit.system = "Linux"
+        kali_hosts = (
+            "127.0.0.1\tlocalhost\n"
+            "127.0.1.1\tkalitest\n"
+            "::1\tlocalhost ip6-localhost ip6-loopback\n"
+            "ff02::1\tip6-allnodes\n"
+            "ff02::2\tip6-allrouters\n"
+        )
+        with (
+            patch("os.path.isfile", return_value=True),
+            patch("os.path.getsize", return_value=len(kali_hosts)),
+            patch("builtins.open", return_value=io.StringIO(kali_hosts)),
+            patch("socket.gethostname", return_value="kalitest"),
+        ):
+            self.assertEqual(
+                net_audit._inspect_hosts_file(),
+                ["Clean (default entries only)"],
+            )
+
+        tampered_hosts = "ff02::1 evil.example\n203.0.113.5 ip6-allnodes\n"
+        with (
+            patch("os.path.isfile", return_value=True),
+            patch("os.path.getsize", return_value=len(tampered_hosts)),
+            patch("builtins.open", return_value=io.StringIO(tampered_hosts)),
+            patch("socket.gethostname", return_value="kalitest"),
+        ):
+            tampered_res = net_audit._inspect_hosts_file()
+            self.assertTrue(any("evil.example" in ln for ln in tampered_res))
+            self.assertTrue(any("203.0.113.5 -> ip6-allnodes" in ln for ln in tampered_res))
+
+        # 3. SharedFolders: inactive Samba does not report default smb.conf [homes]
+        smb_audit = SharedFoldersAudit()
+        smb_audit.system = "Linux"
+        default_smb = "[global]\nworkgroup = WORKGROUP\n[homes]\ncomment = Home Directories\nvalid users = %S\n"
+        real_open = builtins.open
+
+        def fake_smb_open(path, *args, **kwargs):
+            if path == "/etc/samba/smb.conf":
+                return io.StringIO(default_smb)
+            if path == "/etc/exports":
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        with (
+            patch.object(smb_audit, "_linux_samba_active", return_value=False),
+            patch("builtins.open", side_effect=fake_smb_open),
+        ):
+            smb_rep = smb_audit.audit()
+        self.assertEqual(smb_rep["count"], 0)
+        self.assertEqual(smb_rep["shares"], [])
+
+        # 4. SensitivePaths: Linux system targets scan directories with pattern filters (no index.html / .flag FP)
+        self.assertIn("/var/www/html", SensitivePathsAudit._LINUX_SYSTEM_TARGETS)
+        self.assertIn("/var/lib/mysql", SensitivePathsAudit._LINUX_SYSTEM_TARGETS)
+        self.assertNotIn("/var/www/html/*", SensitivePathsAudit._LINUX_SYSTEM_TARGETS)
+        self.assertNotIn("/var/lib/mysql/*", SensitivePathsAudit._LINUX_SYSTEM_TARGETS)
+        with tempfile.TemporaryDirectory() as td:
+            www_dir = os.path.join(td, "var", "www", "html")
+            mysql_dir = os.path.join(td, "var", "lib", "mysql")
+            os.makedirs(www_dir)
+            os.makedirs(mysql_dir)
+            for fname in ("index.html", "index.nginx-debian.html", ".env"):
+                with open(os.path.join(www_dir, fname), "w", encoding="utf-8") as fh:
+                    fh.write("demo")
+            for fname in ("debian-11.8.flag", "mariadb_upgrade_info", "ibdata1", "dump.sql"):
+                with open(os.path.join(mysql_dir, fname), "w", encoding="utf-8") as fh:
+                    fh.write("demo")
+
+            sp = SensitivePathsAudit()
+            sp.system = "Linux"
+            with patch.object(sp, "inspect_acl", return_value=("exposed", "Exposed: World-readable (0o644)")):
+                www_hits = {os.path.basename(x["target"]) for x in sp._scan_target_directory(www_dir)}
+                mysql_hits = {os.path.basename(x["target"]) for x in sp._scan_target_directory(mysql_dir)}
+            self.assertEqual(www_hits, {".env"})
+            self.assertEqual(mysql_hits, {"dump.sql"})
+
+        # 5. EndpointSecurity: Linux Auto Screen Lock is desktop-aware (XFCE != GNOME)
+        ep = SecuritySettingsAudit()
+        ep.system = "Linux"
+        with (
+            patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "XFCE", "DESKTOP_SESSION": "lightdm-xsession"}, clear=False),
+            patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("gsettings", "xfconf-query") else None),
+            patch.object(ep, "_run", side_effect=lambda cmd: "false" if cmd[0] == "xfconf-query" and cmd[-1] == "/lock/enabled" else "true"),
+        ):
+            self.assertEqual(
+                ep._linux_auto_screen_lock({"xfce4-session", "xfce4-screensaver"}),
+                "Disabled (XFCE screensaver lock)",
+            )
+        with (
+            patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "", "DESKTOP_SESSION": ""}, clear=False),
+            patch("shutil.which", return_value="/usr/bin/gsettings"),
+            patch.object(ep, "_run", return_value="true"),
+        ):
+            self.assertEqual(ep._linux_auto_screen_lock(set()), "Unknown")
+        with (
+            patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME", "DESKTOP_SESSION": "gnome"}, clear=False),
+            patch("shutil.which", return_value="/usr/bin/gsettings"),
+            patch.object(ep, "_run", return_value="true"),
+        ):
+            self.assertEqual(
+                ep._linux_auto_screen_lock({"gnome-shell"}),
+                "Enabled (GNOME screensaver lock)",
+            )
+
+        # 6. SummaryReport: Linux AppArmor is not double-counted as Endpoint Protection & Elevation Prompt
+        lin_sum = build_summary_report({
+            "endpoint_security": {
+                "platform": "Linux",
+                "hostname": "kalitest",
+                "checks": {
+                    "Mandatory Access Control": "AppArmor (Enabled)",
+                    "Endpoint Protection": [],
+                    "Host-based Firewall": "nftables (Off)",
+                },
+            }
+        })
+        by_el = {r["element"]: r for r in lin_sum["rows"]}
+        self.assertEqual(by_el["Endpoint Protection"]["status"], "None")
+        self.assertEqual(by_el["Endpoint Protection"]["reference"], "No AV / EDR")
+        self.assertEqual(by_el["Endpoint Protection"]["result"], "N/A")
+        self.assertNotIn("Elevation Prompt", by_el)
+        self.assertEqual(by_el["Access Control (MAC)"]["status"], "Enforced")
+        self.assertEqual(by_el["Access Control (MAC)"]["reference"], "AppArmor")
+        self.assertEqual(by_el["Access Control (MAC)"]["result"], "Pass")
+        self.assertEqual(_SUMMARY_SECTION_MAP["Access Control (MAC)"], "endpoint_security")
+
+        # 7. Credential Guard cleanly removed from CredentialIntegrity, SummaryReport, and HTML map
+        from secuditor.credential_integrity import CredentialIntegrityAudit
+        from secuditor.summary_report import MITRE_MAP
+
+        self.assertFalse(hasattr(CredentialIntegrityAudit, "check_credential_guard"))
+        self.assertNotIn("Credential Guard", MITRE_MAP)
+        self.assertNotIn("Credential Guard", _SUMMARY_SECTION_MAP)
+
+        # 8. EndpointSecurity: Win11 24H2-26H2 WDAC UMCI enforcement & PSv2 GAC assembly check
+        with tempfile.TemporaryDirectory() as td:
+            cip_dir = os.path.join(td, "System32", "CodeIntegrity", "CiPolicies", "Active")
+            os.makedirs(cip_dir)
+            for idx in range(3):
+                with open(os.path.join(cip_dir, f"policy_{idx}.cip"), "wb") as fh:
+                    fh.write(b"cip")
+
+            def _missing_key(*_args, **_kwargs):
+                raise FileNotFoundError("not found")
+
+            fake_winreg = types.SimpleNamespace(
+                KEY_READ=0x20019,
+                KEY_WOW64_64KEY=0x0100,
+                HKEY_LOCAL_MACHINE=object(),
+                OpenKey=_missing_key,
+            )
+            with (
+                patch.dict(os.environ, {"SystemRoot": td}, clear=False),
+                patch.dict(sys.modules, {"winreg": fake_winreg}),
+            ):
+                # UMCI=0 with KMCI=2 and 3 inbox .cip files -> Not Enforced (not Enforced!)
+                res_off = SecuritySettingsAudit._windows_application_control(umci_status=0, kmci_status=2)
+                self.assertTrue(res_off.startswith("Not Enforced (WDAC: User-Mode Off (3 inbox/kernel policies)"))
+                # UMCI=1 -> Audit Only
+                res_aud = SecuritySettingsAudit._windows_application_control(umci_status=1, kmci_status=2)
+                self.assertTrue(res_aud.startswith("Audit Only (WDAC: Audit Only (3 policies)"))
+                # UMCI=2 -> Enforced
+                res_enf = SecuritySettingsAudit._windows_application_control(umci_status=2, kmci_status=2)
+                self.assertTrue(res_enf.startswith("Enforced (WDAC: Enforced (3 policies)"))
+
+            # PSv2 registry="2.0" + .NET 2.0 present, but GAC DLL absent (Win11 25H2/26H2) -> Absent
+            def _ps_reg(_root, _key, val_name):
+                if val_name == "PowerShellVersion":
+                    return "2.0"
+                if val_name == "Install":
+                    return 1
+                return None
+
+            with (
+                patch.dict(os.environ, {"SystemRoot": td}, clear=False),
+                patch("secuditor.endpoint_security.read_registry_value", side_effect=_ps_reg),
+            ):
+                ps_absent = SecuritySettingsAudit._windows_powershell_hardening()
+                self.assertIn("PSv2: Absent", ps_absent)
+                self.assertTrue(ps_absent.startswith("Default"))
+
+            # When GAC DLL actually exists -> Downgrade Risk (PSv2: Installed)
+            gac_dir = os.path.join(
+                td, "assembly", "GAC_MSIL", "System.Management.Automation", "1.0.0.0__31bf3856ad364e35"
+            )
+            os.makedirs(gac_dir)
+            with open(os.path.join(gac_dir, "System.Management.Automation.dll"), "wb") as fh:
+                fh.write(b"MZ")
+            with (
+                patch.dict(os.environ, {"SystemRoot": td}, clear=False),
+                patch("secuditor.endpoint_security.read_registry_value", side_effect=_ps_reg),
+            ):
+                ps_present = SecuritySettingsAudit._windows_powershell_hardening()
+                self.assertIn("PSv2: Installed", ps_present)
+                self.assertTrue(ps_present.startswith("Downgrade Risk"))
 
 
 if __name__ == "__main__":

@@ -309,9 +309,9 @@ class SensitivePathsAudit:
     _LINUX_SYSTEM_TARGETS = (
         "/etc/shadow",
         "/etc/sudoers",
-        "/var/www/html/*",
-        "/var/lib/mysql/*",
-        "/var/lib/postgresql/*/main/*",
+        "/var/www/html",
+        "/var/lib/mysql",
+        "/var/lib/postgresql/*/main",
     )
 
     _MACOS_HOME_EXTRA_TARGETS = (

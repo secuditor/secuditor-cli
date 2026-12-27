@@ -758,7 +758,7 @@ class TestCLI(unittest.TestCase):
                 (
                     "credential_integrity",
                     "Credential Integrity Audit",
-                    "Credential Guard: Active",
+                    "LSA Protection (RunAsPPL): Enabled",
                     {"platform": "Windows", "summary": {"status": "At Risk"}},
                 ),
             ],

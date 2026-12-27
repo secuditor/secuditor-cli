@@ -20,7 +20,6 @@ from ._utils import (
     is_domain_controller,
     read_registry_value,
     run_command_result,
-    run_powershell,
     verify_authenticode_native,
 )
 
@@ -563,46 +562,6 @@ class CredentialIntegrityAudit:
             "Windows Vault": vault_status,
         }
 
-    def check_credential_guard(self) -> str:
-        """Check Windows Defender Credential Guard status via Win32_DeviceGuard."""
-        if is_domain_controller():
-            return "Not supported on Domain Controllers"
-
-        # Windows Home editions (Core*) do not support Defender Credential Guard
-        edition_id = read_registry_value(
-            "HKLM",
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "EditionID",
-        )
-        if isinstance(edition_id, str) and edition_id.strip().casefold() in (
-            "core",
-            "coren",
-            "coresinglelanguage",
-            "corecountryspecific",
-        ):
-            return "Not supported by current Windows edition"
-
-        data = run_powershell(
-            "$dg = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard "
-            "-ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue; "
-            "if ($null -eq $dg) { '{\"supported\": false}' } "
-            "else { @{ supported = $true; running = @($dg.SecurityServicesRunning) } "
-            "| ConvertTo-Json -Compress }",
-            timeout=self.timeout,
-            parse_json=True,
-        )
-        if not isinstance(data, dict):
-            return "Unknown"
-        if not data.get("supported"):
-            return "Not supported by current Windows edition"
-
-        running = data.get("running") or []
-        if not isinstance(running, list):
-            running = [running]
-        services = {int(x) for x in running if str(x).strip().isdigit()}
-        # Win32_DeviceGuard: 1 = Credential Guard, 2 = HVCI (Core Isolation)
-        return "Enabled" if 1 in services else "Disabled"
-
     def check_wdigest(self) -> str:
         """Check whether WDigest plaintext credential caching is enabled."""
         try:
@@ -825,7 +784,6 @@ class CredentialIntegrityAudit:
 
         if self.system == "Windows":
             cached = self.check_cached_credentials()
-            cred_guard = self.check_credential_guard()
             lsass = self.check_lsass_integrity()
             lsass_sig = self.check_lsass_signature()
             lsa_ppl = self.check_lsa_protection()
@@ -834,7 +792,6 @@ class CredentialIntegrityAudit:
 
             checks = {
                 "Cached Credentials": cached,
-                "Credential Guard": cred_guard,
                 "LSASS Validation": lsass,
                 "LSASS Signature": lsass_sig,
                 "LSA Protection (RunAsPPL)": lsa_ppl,
@@ -843,8 +800,6 @@ class CredentialIntegrityAudit:
             }
 
             critical_fail = False
-            if str(cred_guard).startswith("Disabled"):
-                warnings.append("Credential Guard is disabled.")
             if "INSECURE" in str(lsass.get("WDigest", "")):
                 warnings.append("WDigest plaintext logon caching is enabled.")
                 critical_fail = True

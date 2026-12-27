@@ -11,6 +11,8 @@ import shutil
 import socket
 import stat
 
+import psutil
+
 from ._utils import find_powershell, run_command, run_powershell
 
 __all__ = ["SharedFolders", "SharedFoldersAudit"]
@@ -482,21 +484,47 @@ class SharedFoldersAudit:
 
     # --- Linux Samba & NFS shares ---
 
+    def _linux_samba_active(self) -> bool:
+        """Return True if the Samba file-sharing daemon (smbd) is actively running."""
+        try:
+            for proc in psutil.process_iter(["name"]):
+                if (proc.info.get("name") or "").lower() in ("smbd", "samba"):
+                    return True
+        except Exception:
+            pass
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                if (
+                    conn.status == psutil.CONN_LISTEN
+                    and conn.laddr
+                    and conn.laddr.port in (139, 445)
+                ):
+                    return True
+        except Exception:
+            pass
+        if shutil.which("systemctl"):
+            for svc in ("smbd", "smb", "samba-ad-dc"):
+                state = self._run(["systemctl", "is-active", svc])
+                if state and state.strip().lower() == "active":
+                    return True
+        return False
+
     def _linux_shares(self):
         shares = []
 
-        # 1. Samba shares (/etc/samba/smb.conf or testparm -s)
+        # 1. Samba shares (/etc/samba/smb.conf or testparm -s) — only when smbd is active.
         smb_text = None
-        if shutil.which("testparm"):
-            smb_text = self._run(["testparm", "-s"])
-        if not smb_text:
-            try:
-                with open(
-                    "/etc/samba/smb.conf", encoding="utf-8", errors="replace"
-                ) as f:
-                    smb_text = f.read()
-            except OSError:
-                smb_text = None
+        if self._linux_samba_active():
+            if shutil.which("testparm"):
+                smb_text = self._run(["testparm", "-s"])
+            if not smb_text:
+                try:
+                    with open(
+                        "/etc/samba/smb.conf", encoding="utf-8", errors="replace"
+                    ) as f:
+                        smb_text = f.read()
+                except OSError:
+                    smb_text = None
 
         if smb_text:
             parser = configparser.ConfigParser(

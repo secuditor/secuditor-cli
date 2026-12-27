@@ -166,11 +166,13 @@ class SecuritySettingsAudit:
             + "$dep = $null; "
             "try { $dep = (Get-CimInstance Win32_OperatingSystem "
             "-ErrorAction SilentlyContinue).DataExecutionPrevention_SupportPolicy } catch {}; "
-            "$dg_run = $null; $dg_avail = $null; "
+            "$dg_run = $null; $dg_avail = $null; $dg_umci = $null; $dg_kmci = $null; "
             "try { $dg = Get-CimInstance -Namespace 'root\\Microsoft\\Windows\\DeviceGuard' "
             "-ClassName Win32_DeviceGuard -ErrorAction Stop; "
             "if ($null -ne $dg) { $dg_run = @($dg.SecurityServicesRunning); "
-            "$dg_avail = @($dg.AvailableSecurityProperties) } } catch {}; "
+            "$dg_avail = @($dg.AvailableSecurityProperties); "
+            "$dg_umci = $dg.UsermodeCodeIntegrityPolicyEnforcementStatus; "
+            "$dg_kmci = $dg.CodeIntegrityPolicyEnforcementStatus } } catch {}; "
             "$ep = $null; "
             "try { $ep = [string](Get-ExecutionPolicy -ErrorAction SilentlyContinue) } catch {}; "
             "$bl = $null; "
@@ -185,7 +187,8 @@ class SecuritySettingsAudit:
             "-ClassName MS_SecureBoot -ErrorAction SilentlyContinue).SecureBootEnabled } catch {}; "
             "[PSCustomObject]@{ "
             "defender = $def; av = $av; fw = $fw; dep = $dep; dg_running = $dg_run; "
-            "dg_available = $dg_avail; exec_policy = $ep; bitlocker = $bl; sb_wmi = $sb_wmi "
+            "dg_available = $dg_avail; dg_umci = $dg_umci; dg_kmci = $dg_kmci; "
+            "exec_policy = $ep; bitlocker = $bl; sb_wmi = $sb_wmi "
             "} | ConvertTo-Json -Depth 4 -Compress"
         )
         data = run_powershell(script, timeout=self.timeout, parse_json=True)
@@ -642,14 +645,22 @@ class SecuritySettingsAudit:
                 net2_present = inst_val is not None and int(inst_val) == 1
             except (TypeError, ValueError):
                 net2_present = False
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
             if not net2_present:
-                sys_root = os.environ.get("SystemRoot", r"C:\Windows")
                 net2_present = any(
                     os.path.isfile(os.path.join(sys_root, "Microsoft.NET", arch, "v2.0.50727", "mscorlib.dll"))
                     for arch in ("Framework64", "Framework")
                 )
 
-            psv2_installed = psv2_engine and net2_present
+            psv2_gac_dll = os.path.join(
+                sys_root,
+                "assembly",
+                "GAC_MSIL",
+                "System.Management.Automation",
+                "1.0.0.0__31bf3856ad364e35",
+                "System.Management.Automation.dll",
+            )
+            psv2_installed = psv2_engine and net2_present and os.path.isfile(psv2_gac_dll)
 
             def _pol_on(subkey, val_name):
                 v = read_registry_value("HKLM", subkey, val_name)
@@ -686,10 +697,21 @@ class SecuritySettingsAudit:
             return "Unknown"
 
     @staticmethod
-    def _windows_application_control():
+    def _windows_application_control(umci_status=None, kmci_status=None):
         """Read-only WDAC (Code Integrity) and AppLocker policy check."""
         try:
             import winreg
+
+            def _to_int(val):
+                if val is None or isinstance(val, bool):
+                    return None
+                try:
+                    return int(str(val).strip())
+                except (TypeError, ValueError):
+                    return None
+
+            umci_val = _to_int(umci_status)
+            kmci_val = _to_int(kmci_status)
 
             sys_root = os.environ.get("SystemRoot", r"C:\Windows")
             ci_root = os.path.join(sys_root, "System32", "CodeIntegrity")
@@ -704,15 +726,43 @@ class SecuritySettingsAudit:
                     )
                 except OSError:
                     cip_count = 0
-            wdac_active = si_policy or cip_count > 0
-            if si_policy and cip_count > 0:
-                wdac_label = f"Active ({cip_count + 1} policies)"
-            elif cip_count > 0:
-                wdac_label = f"Active ({cip_count} polic{'y' if cip_count == 1 else 'ies'})"
-            elif si_policy:
-                wdac_label = "Active (SiPolicy)"
+            total_policies = cip_count + (1 if si_policy else 0)
+            pol_word = "policy" if total_policies == 1 else "policies"
+
+            if umci_val == 2:
+                wdac_state = "enforced"
+                wdac_label = (
+                    f"Enforced ({total_policies} {pol_word})"
+                    if total_policies > 0
+                    else "Enforced"
+                )
+            elif umci_val == 1:
+                wdac_state = "audit"
+                wdac_label = (
+                    f"Audit Only ({total_policies} {pol_word})"
+                    if total_policies > 0
+                    else "Audit Only"
+                )
+            elif umci_val == 0:
+                wdac_state = "off"
+                if total_policies > 0:
+                    scope_note = "inbox/kernel" if kmci_val == 2 else "inactive/inbox"
+                    wdac_label = f"User-Mode Off ({total_policies} {scope_note} {pol_word})"
+                else:
+                    wdac_label = "Not Configured"
             else:
-                wdac_label = "Not Configured"
+                # Fallback when Win32_DeviceGuard enforcement status is unavailable
+                if total_policies > 0:
+                    wdac_state = "enforced"
+                    if si_policy and cip_count > 0:
+                        wdac_label = f"Active ({total_policies} policies)"
+                    elif cip_count > 0:
+                        wdac_label = f"Active ({cip_count} {pol_word})"
+                    else:
+                        wdac_label = "Active (SiPolicy)"
+                else:
+                    wdac_state = "off"
+                    wdac_label = "Not Configured"
 
             access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
             al_enforced = 0
@@ -761,12 +811,14 @@ class SecuritySettingsAudit:
                 al_label = "Not Configured"
 
             ac_details = f"WDAC: {wdac_label}, AppLocker: {al_label}"
-            if wdac_active or (al_enforced > 0 and appid_running):
+            if wdac_state == "enforced" or (al_enforced > 0 and appid_running):
                 return f"Enforced ({ac_details})"
-            if al_audit > 0 and appid_running:
+            if wdac_state == "audit" or (al_audit > 0 and appid_running):
                 return f"Audit Only ({ac_details})"
             if al_enforced > 0 or al_audit > 0:
                 return f"Inactive ({ac_details})"
+            if total_policies > 0:
+                return f"Not Enforced ({ac_details})"
             return "Not Configured (No active WDAC or AppLocker policy)"
         except Exception:
             return "Unknown"
@@ -1424,7 +1476,10 @@ class SecuritySettingsAudit:
             exec_pol if exec_pol in valid_policies else "Unknown"
         )
         result["PowerShell Hardening"] = self._windows_powershell_hardening()
-        result["Application Control"] = self._windows_application_control()
+        result["Application Control"] = self._windows_application_control(
+            umci_status=ps_data.get("dg_umci"),
+            kmci_status=ps_data.get("dg_kmci"),
+        )
 
         # 10. Anonymous Access
         result["Anonymous Access"] = self._windows_anonymous_access()
@@ -1575,11 +1630,14 @@ class SecuritySettingsAudit:
         except OSError:
             pass
 
-        # 2. Endpoint Protection (running AV/EDR daemons)
+        # 2. Endpoint Protection (running AV/EDR daemons) & desktop process inventory
         detected_edr = set()
+        running_procs = set()
         for proc in psutil.process_iter(["name"]):
             try:
                 pname = (proc.info.get("name") or "").lower()
+                if pname:
+                    running_procs.add(pname)
                 if pname in self._LINUX_EDR_PROCESSES:
                     detected_edr.add(
                         f"{self._LINUX_EDR_PROCESSES[pname]} (Active)"
@@ -1703,20 +1761,8 @@ class SecuritySettingsAudit:
                 elif systemd_reachable or is_root:
                     result["Host-based Firewall"] = "Not Detected (Off)"
 
-        # 4. Auto Screen Lock
-        if shutil.which("gsettings"):
-            lock_en = self._run([
-                "gsettings",
-                "get",
-                "org.gnome.desktop.screensaver",
-                "lock-enabled",
-            ])
-            if lock_en in ("true", "false"):
-                result["Auto Screen Lock"] = (
-                    "Enabled (GNOME screensaver lock)"
-                    if lock_en == "true"
-                    else "Disabled (GNOME screensaver lock)"
-                )
+        # 4. Auto Screen Lock (desktop-environment aware)
+        result["Auto Screen Lock"] = self._linux_auto_screen_lock(running_procs)
 
         # 5. Kernel Hardening (ASLR)
         try:
@@ -1819,6 +1865,148 @@ class SecuritySettingsAudit:
             result["System Snapshots"] = "Not Detected"
 
         return result
+
+    def _linux_auto_screen_lock(self, running_procs=None):
+        """Query auto screen-lock state for the active Linux desktop environment."""
+        procs = running_procs or set()
+        desktop_env = (
+            f"{os.environ.get('XDG_CURRENT_DESKTOP', '')}:"
+            f"{os.environ.get('DESKTOP_SESSION', '')}"
+        ).lower()
+
+        # XFCE (e.g. Kali Linux default desktop)
+        if "xfce" in desktop_env or bool(
+            procs & {"xfce4-session", "xfce4-screensaver"}
+        ):
+            if shutil.which("xfconf-query"):
+                lock_val = (
+                    self._run([
+                        "xfconf-query",
+                        "-c",
+                        "xfce4-screensaver",
+                        "-p",
+                        "/lock/enabled",
+                    ])
+                    or ""
+                ).strip().lower()
+                if lock_val == "true":
+                    return "Enabled (XFCE screensaver lock)"
+                if lock_val == "false":
+                    return "Disabled (XFCE screensaver lock)"
+
+                saver_val = (
+                    self._run([
+                        "xfconf-query",
+                        "-c",
+                        "xfce4-screensaver",
+                        "-p",
+                        "/saver/enabled",
+                    ])
+                    or ""
+                ).strip().lower()
+                if saver_val == "false":
+                    return "Disabled (XFCE screensaver lock)"
+
+                pm_val = (
+                    self._run([
+                        "xfconf-query",
+                        "-c",
+                        "xfce4-power-manager",
+                        "-p",
+                        "/xfce4-power-manager/lock-screen-suspend-hibernate",
+                    ])
+                    or ""
+                ).strip().lower()
+                if pm_val == "true":
+                    return "Enabled (XFCE power manager lock)"
+                if pm_val == "false":
+                    return "Disabled (XFCE power manager lock)"
+
+            if "xfce4-screensaver" in procs:
+                return "Enabled (XFCE screensaver lock)"
+            if "light-locker" in procs:
+                return "Enabled (light-locker)"
+            return "Unknown"
+
+        # KDE Plasma
+        if (
+            "kde" in desktop_env
+            or "plasma" in desktop_env
+            or "plasmashell" in procs
+        ):
+            cfg_path = os.path.expanduser("~/.config/kscreenlockerrc")
+            try:
+                with open(cfg_path, encoding="utf-8", errors="replace") as f:
+                    for raw_line in f:
+                        line = raw_line.strip().lower()
+                        if line.startswith("autolock="):
+                            val = line.split("=", 1)[1].strip()
+                            if val == "false":
+                                return "Disabled (KDE screen locker)"
+                            if val == "true":
+                                return "Enabled (KDE screen locker)"
+            except OSError:
+                pass
+            return "Unknown"
+
+        # Cinnamon
+        if "cinnamon" in desktop_env or "cinnamon-screensaver" in procs:
+            if shutil.which("gsettings"):
+                lock_en = self._run([
+                    "gsettings",
+                    "get",
+                    "org.cinnamon.desktop.screensaver",
+                    "lock-enabled",
+                ])
+                if lock_en in ("true", "false"):
+                    return (
+                        "Enabled (Cinnamon screensaver lock)"
+                        if lock_en == "true"
+                        else "Disabled (Cinnamon screensaver lock)"
+                    )
+            return "Unknown"
+
+        # MATE
+        if "mate" in desktop_env or "mate-screensaver" in procs:
+            if shutil.which("gsettings"):
+                lock_en = self._run([
+                    "gsettings",
+                    "get",
+                    "org.mate.screensaver",
+                    "lock-enabled",
+                ])
+                if lock_en in ("true", "false"):
+                    return (
+                        "Enabled (MATE screensaver lock)"
+                        if lock_en == "true"
+                        else "Disabled (MATE screensaver lock)"
+                    )
+            return "Unknown"
+
+        # GNOME / Ubuntu / Unity / Budgie / Pop / Pantheon only
+        if (
+            any(
+                tok in desktop_env
+                for tok in ("gnome", "ubuntu", "unity", "budgie", "pop", "pantheon")
+            )
+            or "gnome-shell" in procs
+        ):
+            if shutil.which("gsettings"):
+                lock_en = self._run([
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.screensaver",
+                    "lock-enabled",
+                ])
+                if lock_en in ("true", "false"):
+                    return (
+                        "Enabled (GNOME screensaver lock)"
+                        if lock_en == "true"
+                        else "Disabled (GNOME screensaver lock)"
+                    )
+            return "Unknown"
+
+        return "Unknown"
 
     def _macos_audit(self):
         result = {

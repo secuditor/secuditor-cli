@@ -64,7 +64,7 @@ Run a single audit module or `-all` / `--audit` to run the full suite:
 | `-app` | `--apps` | Installed applications inventory |
 | `-dsa` | `--domain` | Domain affiliation, users, LAPS, NTLM, and NTP |
 | `-pwd` | `--password` | Password policy, lockout settings, and PIN/biometrics |
-| `-crd` | `--credentials` | Credential integrity (SAM/shadow ACLs, LSASS/ptrace, Credential Guard, cached creds) |
+| `-crd` | `--credentials` | Credential integrity (SAM/shadow ACLs, LSASS/ptrace, RunAsPPL, cached creds) |
 | `-prx` | `--proxy` | System/environment proxy settings, PAC scripts, and local proxy listeners |
 | `-ssl` | `--intercep` | SSL/TLS interception and certificate trust inspection |
 | `-all` | `--audit` | Run all 14 audits in sequence |

@@ -17,12 +17,12 @@ MITRE_MAP = {
     "Network Gateway": "T1046 (Network Service Discovery)",
     "Auto Screen Lock": "T1078.003 (Local Access)",
     "Elevation Prompt": "T1548.002 (Bypass UAC)",
+    "Access Control (MAC)": "T1562.001 (Impair Defenses)",
     "Memory Integrity": "T1014 (Kernel / Rootkit)",
     "Boot Security Layer": "T1542.003 (Bootkit)",
     "System Restore": "T1490 (Inhibit Recovery)",
     "Disk Encryption": "T1005 (Offline Data Access)",
     "LAPS Protection": "T1078.003 (Local Admin)",
-    "Credential Guard": "T1003.001 (LSASS Dumping)",
     "Credential Integrity": "T1003 (Credential Dumping)",
     "Domain Settings": "–",
     "Password Policy": "T1110 (Brute Force)",
@@ -196,21 +196,8 @@ def build_summary_report(
             rows.append(_row("Endpoint Protection", "Operates", active_prod, "Pass"))
         elif inactive_prod:
             rows.append(_row("Endpoint Protection", "Inactive", inactive_prod, "Fail"))
-        elif not is_win and end_checks.get("Mandatory Access Control"):
-            mac_val = str(end_checks["Mandatory Access Control"])
-            mac_low = mac_val.lower()
-            if mac_low in ("unknown", "unavailable", "n/a"):
-                rows.append(_row("Endpoint Protection", "Unknown", "Not Verified", "N/A"))
-            else:
-                mac_ok = any(t in mac_low for t in ("enabled", "enforcing"))
-                rows.append(
-                    _row(
-                        "Endpoint Protection",
-                        "Operates" if mac_ok else "Inactive",
-                        mac_val,
-                        "Pass" if mac_ok else "Fail",
-                    )
-                )
+        elif not is_win and "Endpoint Protection" in end_checks:
+            rows.append(_row("Endpoint Protection", "None", "No AV / EDR", "N/A"))
         else:
             rows.append(_row("Endpoint Protection", "Unknown", "Not Verified", "N/A"))
 
@@ -289,12 +276,13 @@ def build_summary_report(
         elif "Mandatory Access Control" in end_checks:
             mac_v = str(end_checks.get("Mandatory Access Control") or "Unknown")
             mac_l = mac_v.lower()
+            mac_ref = mac_v.split("(", 1)[0].strip() or "AppArmor / SELinux"
             if "enabled" in mac_l or "enforcing" in mac_l:
-                rows.append(_row("Elevation Prompt", "Enforced", mac_v, "Pass"))
+                rows.append(_row("Access Control (MAC)", "Enforced", mac_ref, "Pass"))
             elif "disabled" in mac_l or "permissive" in mac_l:
-                rows.append(_row("Elevation Prompt", "Inactive", mac_v, "Fail"))
+                rows.append(_row("Access Control (MAC)", "Inactive", mac_ref, "Fail"))
             else:
-                rows.append(_row("Elevation Prompt", "Unknown", "AppArmor / SELinux", "N/A"))
+                rows.append(_row("Access Control (MAC)", "Unknown", "AppArmor / SELinux", "N/A"))
 
     # 6. Memory Integrity (Core Isolation / ASLR / SIP)
     if end_checks:
@@ -398,26 +386,13 @@ def build_summary_report(
         else:
             rows.append(_row("LAPS Protection", "Inactive", "Enterprise Related", "Fail"))
 
-    # 10b. Credential Guard & Credential Integrity (-crd)
+    # 10b. Credential Integrity (-crd)
     if crd and "error" not in crd:
         crd_checks = crd.get("checks") if isinstance(crd.get("checks"), dict) else {}
         crd_summary = crd.get("summary") if isinstance(crd.get("summary"), dict) else {}
         crd_overall = str(crd_summary.get("status") or "Unknown")
 
         if is_win:
-            cg = str(crd_checks.get("Credential Guard") or "Unknown")
-            cg_l = cg.lower()
-            if cg_l == "enabled":
-                rows.append(_row("Credential Guard", "Enforced", "Enterprise Related", "Pass"))
-            elif "domain controller" in cg_l:
-                rows.append(_row("Credential Guard", "N/A", "Domain Controller", "N/A"))
-            elif "not supported" in cg_l:
-                rows.append(_row("Credential Guard", "N/A", "Enterprise Related", "N/A"))
-            elif cg_l.startswith("disabled"):
-                rows.append(_row("Credential Guard", "Inactive", "Enterprise Related", "Fail"))
-            else:
-                rows.append(_row("Credential Guard", "Unknown", "Enterprise Related", "N/A"))
-
             lsa_ppl = str(crd_checks.get("LSA Protection (RunAsPPL)") or "").lower()
             if crd_overall == "At Risk":
                 rows.append(_row("Credential Integrity", "Exposed", "LSASS & Hives", "Fail"))

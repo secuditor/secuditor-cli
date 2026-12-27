@@ -1,3 +1,12 @@
+secuditor (1.3.4-0kali1) kali-dev; urgency=medium
+
+  * New upstream release 1.3.4.
+  * Fix Linux/Kali false positives across Domain Settings (winbind), Sensitive Paths, Hosts File, Auto Screen Lock, Shared Folders, and Summary Report MAC deduplication.
+  * Remove Windows Credential Guard check from Credential Integrity and Summary Report.
+  * Fix Windows 11 WDAC UMCI enforcement verification and PowerShell v2 GAC assembly check.
+
+ -- Menahem Levinski <mennylevinski@secuditor.com>  Sat, 26 Dec 2026 18:55:00 +0200
+
 secuditor (1.3.3-0kali1) kali-dev; urgency=medium
 
   * New upstream release 1.3.3.

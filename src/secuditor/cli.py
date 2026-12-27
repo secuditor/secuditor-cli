@@ -231,7 +231,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="audit",
         action="store_const",
         const="crd",
-        help="Audit credential integrity (SAM/shadow, LSASS/ptrace, Credential Guard, cached creds)",
+        help="Audit credential integrity (SAM/shadow, LSASS/ptrace, RunAsPPL, cached creds)",
     )
     group.add_argument(
         "-prx",

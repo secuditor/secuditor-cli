@@ -3,7 +3,19 @@ All notable changes to **Secuditor CLI** are documented in this file.
 
 ---
 
-## [1.3.3] – 2026-12-26 Latest
+## [1.3.4] – 2026-12-26 Latest
+- Fixed `DomainSettingsAudit` falsely reporting `Winbind directory` on standalone Linux/Kali hosts where `libnss-winbind` is pre-installed in `/etc/nsswitch.conf` without an active `winbindd` runtime pipe
+- Fixed `SensitivePathsAudit` flagging benign default Linux webroot HTML pages (`/var/www/html/index*.html`) and MariaDB metadata/engine files (`/var/lib/mysql/debian-*.flag`, `mariadb_upgrade_info`) as High Risk by scanning `/var/www/html`, `/var/lib/mysql`, and `/var/lib/postgresql/*/main` through bounded pattern-filtered directory scans
+- Fixed `NetworkSettingsAudit` flagging standard Debian/Linux IPv6 multicast `/etc/hosts` entries (`ff02::1 ip6-allnodes`, `ff02::2 ip6-allrouters`, `ff02::3 ip6-allhosts`, `ff00::0 ip6-mcastprefix`, `fe00::0 ip6-localnet`) as custom redirects
+- Fixed `EndpointSecurity` Linux `Auto Screen Lock` falsely reporting `GNOME screensaver lock` on XFCE (Kali default) and other non-GNOME desktops; added desktop-environment-aware checks for XFCE (`xfconf-query` / `xfce4-screensaver`), KDE Plasma (`kscreenlockerrc`), Cinnamon, MATE, and GNOME
+- Fixed `SummaryReport` double-counting Linux `AppArmor` / `SELinux` under both `Endpoint Protection` and `Elevation Prompt`; Linux now reports `Endpoint Protection` (`None / No AV / EDR / N/A` when no AV/EDR daemon is running) separately from `Access Control (MAC)` (with matching HTML report section anchor)
+- Fixed `SharedFoldersAudit` reporting inactive default `/etc/samba/smb.conf` shares (such as `[homes]`) on Linux hosts where Samba (`smbd`) is not running
+- Removed the Windows Defender Credential Guard check from `CredentialIntegrityAudit` and `SummaryReport` (retaining LSASS validation, RunAsPPL, WDigest, SAM/SECURITY hive ACLs, and cached credential auditing)
+- Fixed `EndpointSecurity` on Windows 11 24H2–26H2: `Application Control` now verifies `Win32_DeviceGuard.UsermodeCodeIntegrityPolicyEnforcementStatus` (distinguishing `Enforced`, `Audit Only`, and `User-Mode Off` inbox/kernel `.cip` policies), and `PowerShell Hardening` verifies the PowerShell v2 GAC assembly before flagging `PSv2: Installed`
+
+---
+
+## [1.3.3] – 2026-12-26
 - Added native Debian / Kali Linux Python packaging (`debian/` with `dh-python`/`pybuild`, `man/secuditor.1`, `MANIFEST.in`, `.gitattributes`) and automated Kali Rolling `.deb` build, Lintian, install smoke-test, and PyPI integrity GitHub Actions workflow
 - Added auto-clearing `Working....` progress dots on interactive TTY `stderr` for direct single-check, `-all`, `-wif`, and standalone `--json` runs without polluting `stdout` or piped output
 - Updated `System Restore` passing status in `SummaryReport` from `Operates` to `Enforced`

@@ -914,7 +914,13 @@ class DomainSettingsAudit:
                     if db.strip().lower() not in ("passwd", "group"):
                         continue
                     tokens = {t.strip().lower() for t in rest.split()}
-                    if "winbind" in tokens:
+                    # Debian/Kali install libnss-winbind by default and add "winbind" to
+                    # nsswitch.conf even on standalone hosts where winbindd is stopped.
+                    # Only treat "winbind" as active when a winbindd runtime pipe exists.
+                    if "winbind" in tokens and (
+                        os.path.exists("/run/samba/winbindd/pipe")
+                        or os.path.exists("/var/run/samba/winbindd/pipe")
+                    ):
                         return "Winbind"
                     if "ldap" in tokens or "nslcd" in tokens:
                         return "LDAP"
